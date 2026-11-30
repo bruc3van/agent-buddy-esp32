@@ -246,8 +246,11 @@ void handleLine(const String &line) {
   } else if (!strcmp(t, "net")) {  // 电脑的最新地址（也只认串口）
     if (!lineFromNet) netSetDial(doc);
   } else if (!strcmp(t, "ui")) {  // 切换页面：{"t":"ui","screen":2,"tab":1,"period":0}
-    if (doc["agent"].is<int>()) buddyAgent = constrain((int)doc["agent"], 0, 2);  // Buddy 页：0 Claude / 1 Codex / 2 DeepSeek
-    if (doc["set"].is<int>()) setSec = constrain((int)doc["set"], 0, 5);  // 设置页分区（5 是旧的「电脑」，drawSettings 里换成 1「连接」）
+    if (doc["agent"].is<int>()) {  // Buddy 页：0 Claude / 1 Codex / 2 DeepSeek；关掉的 Agent 不能选
+      int a = constrain((int)doc["agent"], 0, 2);
+      buddyAgent = agOn(a) ? a : agFirstEnabled();
+    }
+    if (doc["set"].is<int>()) setSec = constrain((int)doc["set"], 0, 6);  // 设置页分区（5 是旧的「电脑」，drawSettings 里换成 1「连接」；6 伙伴）
     if (doc["screen"].is<int>()) setScreen((Screen)constrain((int)doc["screen"], 0, 5));
     if (doc["tab"].is<int>()) magTab = constrain((int)doc["tab"], 0, 3);
     if (doc["period"].is<int>()) muPeriod = constrain((int)doc["period"], 0, 3);
@@ -283,8 +286,14 @@ void handleLine(const String &line) {
       spkBeep((int)doc["beep"], doc["vol"] | -1);
     }  // 扫描板上接的传感器 / 模组
 
-  } else if (!strcmp(t, "sfx")) {  // 8-bit 音效
-    sfxPlay(doc["n"] | "");
+  } else if (!strcmp(t, "sfx")) {  // 8-bit 音效（c/d 前缀分别是 Codex / DeepSeek，没前缀是 Claude）
+    const char *n = doc["n"] | "";
+    auto baseSfx = [](const char *s) { return !strcmp(s, "start") || !strcmp(s, "alert") || !strcmp(s, "done") || !strcmp(s, "error"); };
+    int a = -1;  // -1：不是某个 Agent 的提醒音，照常播
+    if (baseSfx(n)) a = 0;
+    else if (n[0] == 'c' && baseSfx(n + 1)) a = 1;
+    else if (n[0] == 'd' && baseSfx(n + 1)) a = 2;
+    if (a < 0 || agOn(a)) sfxPlay(n);
   } else if (!strcmp(t, "au")) {  // bridge 发来的语音片段（关了语音播报、静音、有人说话时丢弃）
     if (voiceAllowed()) spkPushB64(doc["d"] | "");
   } else if (!strcmp(t, "act")) {  // Mac 键鼠空闲秒数 + 麦克风是否被占用
@@ -747,7 +756,13 @@ void onTap(int x, int y, uint32_t now) {
     homeTap(x, y);
   } else if (screen == SCR_BUDDY) {
     if (x < 50 && y < 46) setScreen(SCR_HOME);  // home 按钮：触控区比画出来的大一圈
-    else if (y < 42 && x >= BS_X && x < BS_X + 3 * BS_W) buddyAgent = (x - BS_X) / BS_W;  // 标题栏：Claude / Codex / DeepSeek 切换
+    else if (y < 42 && x >= BS_X && x < BS_X + 3 * BS_W) {  // 标题栏：启用的 Agent 平分，点哪个换哪个
+      int list[AG_N], n = agList(list);
+      if (n) {
+        int k = (x - BS_X) / ((3 * BS_W) / n);
+        if (k >= 0 && k < n) buddyAgent = list[k];
+      }
+    }
     else if (buddyAgent == 1 && x >= 252 && y >= QC_Y1 + 34 && y < QC_Y2 && cxAcctN > 1) {  // 点 Codex 5 小时卡下半部分（进度条和账号名）：换账号（自动 → 账号 1 → 账号 2 → 自动）
       Host.println("CXACC");
       cxSwitchAt = now;
@@ -782,14 +797,16 @@ void onTap(int x, int y, uint32_t now) {
   }
 }
 
-// ---------- 左右滑动换页：首页 → Claude → Codex → DeepSeek → magpie → 雷达 ----------
-const int PAGE_N = 6;
+// ---------- 左右滑动换页：首页 → 启用的 Agent 页 → magpie → 雷达 ----------
+int pageCount() { return agEnabledN() + 3; }  // 首页 + Agent 页 + magpie + 雷达
+
 int pageIndex() {
+  int n = agEnabledN();
   switch (screen) {
     case SCR_HOME: return 0;
-    case SCR_BUDDY: return 1 + buddyAgent;
-    case SCR_MAGPIE: return 4;
-    case SCR_RADAR: return 5;
+    case SCR_BUDDY: return 1 + agPos(buddyAgent);
+    case SCR_MAGPIE: return 1 + n;
+    case SCR_RADAR: return 2 + n;
     default: return -1;  // 设置页、键盘不参与
   }
 }
@@ -797,12 +814,13 @@ int pageIndex() {
 bool pageSwipe(int dir, uint32_t now) {
   int i = pageIndex();
   if (i < 0) return false;
-  int j = constrain(i + dir, 0, PAGE_N - 1);
+  int n = agEnabledN();
+  int j = constrain(i + dir, 0, pageCount() - 1);
   pageDotsAt = now;
   if (j == i) return true;
   if (j == 0) setScreen(SCR_HOME);
-  else if (j <= 3) { buddyAgent = j - 1; setScreen(SCR_BUDDY); }
-  else setScreen(j == 4 ? SCR_MAGPIE : SCR_RADAR);
+  else if (j <= n) { buddyAgent = agEnabledAt(j - 1); setScreen(SCR_BUDDY); }
+  else setScreen(j == n + 1 ? SCR_MAGPIE : SCR_RADAR);
   return true;
 }
 
@@ -810,10 +828,11 @@ bool pageSwipe(int dir, uint32_t now) {
 void drawPageDots(uint32_t now) {
   int i = pageIndex();
   if (i < 0 || !pageDotsAt || now - pageDotsAt > 1500) return;
-  int w = (PAGE_N - 1) * 10 + 8 + 16, x = 240 - w / 2, y = 226;
+  int n = pageCount();
+  int w = (n - 1) * 10 + 8 + 16, x = 240 - w / 2, y = 226;
   pxPanel(x, y, w, 14, P_PANEL, P_EDGE, false);
   int cx = x + 8;
-  for (int k = 0; k < PAGE_N; k++) {
+  for (int k = 0; k < n; k++) {
     int dw = k == i ? 16 : 6;
     gfx->fillRect(cx, y + 5, dw, 4, k == i ? P_TEXT : P_DIM);
     cx += dw + 4;

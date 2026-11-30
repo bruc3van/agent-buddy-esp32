@@ -14,7 +14,8 @@ enum {
   H_SLEEP0 = 26,  // 26~29：熄屏时长
   H_BRIGHT = 30, H_NIGHT = 32, H_ACCT = 33, H_DIAG = 34, H_POWEROFF = 35, H_CLOCK = 36, H_MICPAUSE, H_SEATCAL, H_SEATCLR,  // id 都要小于 H_WSCAN
   H_OFFNO = 200, H_OFFYES,  // 关机确认框（命中表最后登记，盖住下面所有控件）
-  H_WSCAN = 40, H_WFORGET, H_WNET = 50,  // H_WNET + i：第 i 个网络
+  H_WSCAN = 40, H_WFORGET, H_AG0 = 42,  // H_AG0..H_AG0+2：Agent 开关（42~44，空出 41 给 Wi-Fi 的「忘记」）
+  H_WNET = 50,  // H_WNET + i：第 i 个网络
   H_PCADD = 100, H_PCALLOW, H_PCDENY, H_PCPREF, H_PCDEL, H_PC0 = 110,  // 电脑：H_PC0 + i 是第 i 台
 };
 
@@ -68,6 +69,9 @@ void settingsLoad() {
   seatCal = prefs.getBool("seatcal", false);
   seatCalX = prefs.getShort("seatx", 0);
   seatCalY = prefs.getShort("seaty", 800);
+  int m = prefs.getUChar("agents", 0x07) & 0x07;
+  for (int i = 0; i < AG_N; i++) cfgAgOn[i] = (m & (1 << i)) != 0;
+  agNormalize();
 }
 
 void settingsSave() {
@@ -86,17 +90,28 @@ void settingsSave() {
   prefs.putUChar("sleepm", cfgSleepMin);
   prefs.putBool("micpause", cfgMicPause);
   prefs.putBool("night", cfgNightDim);
+  prefs.putUChar("agents", agMask());
   cfgDirty = true;
 }
 
-// bridge 的 /audio 改开关：{"t":"ui","voice":0,"sfx":1,"mute":0,"dsec":60}
+// bridge 的 /audio 改声音开关：{"t":"ui","voice":0,"sfx":1,"mute":0,"dsec":60}；/agents 改 Agent：{"t":"ui","agents":6}
 void settingsFromJson(JsonDocument &doc) {
   bool any = false;
   if (doc["voice"].is<int>()) { cfgVoice = (int)doc["voice"] == 1; any = true; }
   if (doc["sfx"].is<int>()) { cfgSfx = (int)doc["sfx"] == 1; any = true; }
   if (doc["mute"].is<int>()) { spkMute = (int)doc["mute"] == 1; any = true; }
   if (doc["dsec"].is<int>()) { cfgDoneSec = constrain((int)doc["dsec"], 0, 65535); any = true; }
-  if (any) settingsSave();
+  if (doc["agents"].is<int>()) {
+    int m = (int)doc["agents"] & 0x07;
+    if (m) {  // 至少留一个；0 当成误输入，不把三个全关掉
+      for (int i = 0; i < AG_N; i++) cfgAgOn[i] = (m & (1 << i)) != 0;
+      any = true;
+    }
+  }
+  if (any) {
+    agNormalize();
+    settingsSave();
+  }
 }
 
 // 变了马上报，平时每 10 秒报一次（bridge 重启后也能拿到）
@@ -109,8 +124,8 @@ void settingsTick(uint32_t now) {
   if (!cfgDirty && now - cfgSentAt < 10000) return;
   cfgDirty = false;
   cfgSentAt = now;
-  Host.printf("CFG {\"voice\":%d,\"sfx\":%d,\"mute\":%d,\"dsec\":%d,\"vol\":%d,\"greet\":%d,\"mmute\":%d,\"talk\":%d}\n",
-                cfgVoice, cfgSfx, spkMute, cfgDoneSec, spkVol, cfgGreet, cfgMeetMute, userTalking());
+  Host.printf("CFG {\"voice\":%d,\"sfx\":%d,\"mute\":%d,\"dsec\":%d,\"vol\":%d,\"greet\":%d,\"mmute\":%d,\"talk\":%d,\"agents\":%d}\n",
+                cfgVoice, cfgSfx, spkMute, cfgDoneSec, spkVol, cfgGreet, cfgMeetMute, userTalking(), agMask());
 }
 
 void settingsOpen() {
@@ -267,6 +282,20 @@ int drawDisplayPane(int y) {
   ry = setToggleRow("离开时显示时钟", cfgClock, ry, H_CLOCK, true);
   ry = setToggleRow("显示完整账号（邮箱）", cfgShowAcct, ry, H_ACCT, false);
   y = ry + 10;
+  return y + 8 - y0;
+}
+
+// 伙伴：哪个 Agent 出现在首页、Buddy 页和通知里。至少保留一个，免得整块屏没有可显示的伙伴
+int drawAgentPane(int y) {
+  int y0 = y;
+  y = setGroupHead("启用", y);
+  setGroup(y, 3);
+  int ry = y + 2;
+  ry = setToggleRow("Claude Code", cfgAgOn[0], ry, H_AG0, true);
+  ry = setToggleRow("Codex", cfgAgOn[1], ry, H_AG0 + 1, false);
+  ry = setToggleRow("DeepSeek", cfgAgOn[2], ry, H_AG0 + 2, false);
+  y = ry + 10;
+  y = setFootnote("关闭后隐藏角色、页面、卡片和通知；至少保留一个", y - 4);
   return y + 8 - y0;
 }
 
@@ -490,15 +519,17 @@ int drawRadarPane(int y) {
   return ry + 10 - y0;
 }
 
-const char *const SEC_GLYPH[5][8] = {
+const char *const SEC_GLYPH[7][8] = {
   {"...1..1.", "..11...1", "1111.1.1", "1111.1.1", "1111.1.1", "1111.1.1", "..11...1", "...1..1."},  // 喇叭
   {"..1111..", ".1....1.", "1..11..1", ".1....1.", "..1..1..", "........", "...11...", "...11..."},  // 连接：Wi-Fi
   {"1..1..1.", ".1...1..", "..111...", "1.111.1.", "..111...", ".1...1..", "1..1..1.", "........"},  // 太阳
   {"", "", "", "", "", "", "", ""},                                                                  // 雷达用 16px 图标
   {"...11...", "...11...", "........", "..111...", "...11...", "...11...", "...11...", "..1111.."},  // i
+  {"", "", "", "", "", "", "", ""},                                                                  // 5 是旧的「电脑」，打开时改跳「连接」
+  {"..1111..", ".1....1.", "1.1..1.1", "1......1", "1.1111.1", ".1....1.", "..1111..", "...11..."},  // 伙伴：小机器人
 };
-const char *SEC_NAME[5] = {"声音", "连接", "显示", "雷达", "关于"};
-const int SEC_N = 5, SEC_ORDER[5] = {1, 0, 2, 3, 4};  // 分区栏里的顺序：连接不上时其它设置都没用，「连接」排第一
+const char *SEC_NAME[7] = {"声音", "连接", "显示", "雷达", "关于", "连接", "伙伴"};
+const int SEC_N = 6, SEC_ORDER[6] = {1, 6, 0, 2, 3, 4};  // 分区栏里的顺序：连接不上时其它设置都没用，「连接」排第一
 
 // 分区图标：16×16 单色（同 magpie 页签，不再用 macOS 的彩色底块）；bg 是图标下面的底色
 void drawSecIcon(int i, int x, int y, uint16_t c, uint16_t bg) {
@@ -602,6 +633,7 @@ void drawSettings(uint32_t now) {
     case 1: h = drawPcPane(y, now); h += drawWifiPane(y + h, now); break;  // 连接：先电脑，再 Wi-Fi
     case 2: h = drawDisplayPane(y); break;
     case 3: h = drawRadarPane(y); break;
+    case 6: h = drawAgentPane(y); break;
     default: h = drawAboutPane(y); break;
   }
   setContentH[setSec] = h;
@@ -663,7 +695,7 @@ void settingsTap(int x, int y) {
   } else if (id == H_HOME) {
     offAsk = false;
     setScreen(SCR_HOME);
-  } else if (id >= H_SEC0 && id < H_SEC0 + 6) {
+  } else if (id >= H_SEC0 && id < H_SEC0 + 7) {  // 分区编号到 6；SEC_N 是侧栏条数，不是最大编号 + 1
     setSec = id - H_SEC0;
     setScroll[setSec] = 0;
     settingsOpen();
@@ -678,6 +710,13 @@ void settingsTap(int x, int y) {
   } else if (id == H_PCDEL) {
     netRemoveHost(pcSel);
     pcSel = -1;
+  } else if (id >= H_AG0 && id < H_AG0 + AG_N) {
+    int a = id - H_AG0;
+    if (!cfgAgOn[a] || agEnabledN() > 1) {  // 最后一个不能关
+      cfgAgOn[a] = !cfgAgOn[a];
+      agNormalize();
+      settingsSave();
+    }
   } else if (id >= H_WSCAN) {
     wifiHit(id);
   } else if (id == H_MUTE) {

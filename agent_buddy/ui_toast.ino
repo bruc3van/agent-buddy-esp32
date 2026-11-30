@@ -5,7 +5,6 @@ const char *const IC_CHECK[8] = {"........", ".......1", "......11", ".....11.",
 const char *const IC_CROSS[8] = {"11....11", "111..111", ".111111.", "..1111..", "..1111..", ".111111.", "111..111", "11....11"};
 const char *const IC_HAND[8] = {"..1.1...", ".11.11..", ".11.111.", ".111111.", "1111111.", "1111111.", ".11111..", "..1111.."};
 
-const int AG_N = 3;  // Claude / Codex / DeepSeek
 uint32_t toastDoneAt[AG_N] = {0, 0, 0}, toastErrAt[AG_N] = {0, 0, 0};
 int toastLastMode[AG_N] = {-1, -1, -1};
 long doneSeq[AG_N] = {-1, -1, -1};  // bridge 发来的完成次数（"dn"）；-1 = 开机后还没收到，或 bridge 太旧不发
@@ -66,11 +65,11 @@ void toastTick(uint32_t now) {
     int m = agMode(a);
     if (m != toastLastMode[a]) {
       // 开机后收到的第一个状态不算：bridge 会把「刚完成」保持一小会儿，重启时会被重复计数
-      if (m == M_DONE && toastLastMode[a] != -1) {
+      if (agOn(a) && m == M_DONE && toastLastMode[a] != -1) {
         toastDoneAt[a] = now;
         if (doneSeq[a] < 0) doneAdd(a, 1);  // 旧 bridge 不发完成次数：退回按状态跳变计
       }
-      if (m == M_ERROR) toastErrAt[a] = now;
+      if (agOn(a) && m == M_ERROR) toastErrAt[a] = now;
       toastLastMode[a] = m;
     }
   }
@@ -90,13 +89,13 @@ void drawToast(uint32_t now) {
   bool onBuddy = screen == SCR_BUDDY;
   for (int a = 0; a < AG_N && kind < 0; a++) {
     int m = agMode(a);
-    if (m == M_WAITING && !(onBuddy && buddyAgent == a)) { kind = 0; agent = a; }
+    if (agOn(a) && m == M_WAITING && !(onBuddy && buddyAgent == a)) { kind = 0; agent = a; }
   }
   if (kind < 0 && privacyOn && screen != SCR_RADAR) kind = 1;
   for (int a = 0; a < AG_N && kind < 0; a++)
-    if (toastErrAt[a] && now - toastErrAt[a] < 6000 && !(onBuddy && buddyAgent == a)) { kind = 2; agent = a; endAt = toastErrAt[a] + 6000; }
+    if (agOn(a) && toastErrAt[a] && now - toastErrAt[a] < 6000 && !(onBuddy && buddyAgent == a)) { kind = 2; agent = a; endAt = toastErrAt[a] + 6000; }
   for (int a = 0; a < AG_N && kind < 0; a++)
-    if (toastDoneAt[a] && now - toastDoneAt[a] < 4000 && !(onBuddy && buddyAgent == a)) { kind = 3; agent = a; endAt = toastDoneAt[a] + 4000; }
+    if (agOn(a) && toastDoneAt[a] && now - toastDoneAt[a] < 4000 && !(onBuddy && buddyAgent == a)) { kind = 3; agent = a; endAt = toastDoneAt[a] + 4000; }
   if (kind < 0) { ntKey = ""; return; }
 
   String key = String(kind) + agent;

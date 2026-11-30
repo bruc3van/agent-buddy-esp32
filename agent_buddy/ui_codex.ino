@@ -280,15 +280,19 @@ const char *const IC_CODEX8[8] = {"........", ".1......", "..1.....", "...1...."
 // 标题栏：屋子图标右边是 Claude Code / Codex / DeepSeek 切换标签，样式同 magpie 页（选中的填色块 + 深色字，
 // 只是填的是各自的品牌色）；没选中的：灰图标 + 暗字。同时在跑的会话多于 1 个时，名字后面跟一个小数字。底下一道像素虚线
 void drawBuddySwitch() {
-  for (int i = 0; i < 3; i++) {
-    int x = BS_X + i * BS_W;
+  int list[AG_N], n = agList(list);
+  if (!n) return;
+  const int total = 3 * BS_W, tw = total / n;  // 关掉某个 Agent 后，剩下的标签平分整条标题栏
+  for (int k = 0; k < n; k++) {
+    int i = list[k];
+    int x = BS_X + k * tw;
     bool on = i == buddyAgent;
     uint16_t c = agColor(i), fg = on ? P_BG : P_DIM;
-    int n = agSessions(i);
-    String t = agTitle(i), ns = n > 1 ? String(n) : "";
-    if (on) pxPanel(x + 2, 6, BS_W - 4, 28, c, c, false);
+    int sn = agSessions(i);
+    String t = agTitle(i), ns = sn > 1 ? String(sn) : "";
+    if (on) pxPanel(x + 2, 6, tw - 4, 28, c, c, false);
     int cw = 16 + 6 + pxW(t, 1) + (ns.length() ? 5 + pxChipW(ns) : 0);  // 图标 16 + 间隔 + 名字 + 会话数
-    int lx = x + BS_W / 2 - cw / 2;
+    int lx = x + tw / 2 - cw / 2;
     drawIcon8(agIcon8(i), lx, 12, 2, on ? P_BG : c);  // 没选中时图标也用品牌色，一眼分得清是谁
     pxText(t, lx + 22, 25, fg, 1);
     if (ns.length()) pxChip(lx + 22 + pxW(t, 1) + 5, 25, ns, on ? P_BG : P_EDGE, on ? c : P_TEXT);  // 会话数用灰色小标签，红色只留给等你确认

@@ -10,6 +10,8 @@
                             烧录固件：默认用 firmware/ 里预编译的版本，不需要装 Arduino
   buddy build               用 arduino-cli 编译固件并更新 firmware/（开发用）
   buddy hooks on|off        只注册 / 移除 Claude Code、Codex 与 DeepSeek Harness 的 hooks
+  buddy agents [claude|codex|deepseek on|off]
+                            查看或修改屏幕上启用哪些 Agent（保存在板子上）
   buddy record [秒] | snap | gamma [值]
   buddy pair --wifi         没有 USB 时和板子配对（板子上先打开 设置 → 电脑 → 添加电脑，核对 6 位验证码）
   buddy uninstall
@@ -22,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -774,8 +777,13 @@ def dsh_hook_cmd():
     return f"{q(os.path.join(BRIDGE, 'hook.sh'))} deepseek"
 
 
-def dsh_block():
-    path = DSH_HOOKS.replace("\\", "/")
+def dsh_hooks_json():
+    hooks = {"hooks": {ev: [{"hooks": [{"type": "command", "command": dsh_hook_cmd(), "timeout": 5}]}] for ev in DSH_EVENTS}}
+    return json.dumps(hooks, indent=2, ensure_ascii=False) + "\n"
+
+
+def dsh_block(hooks_path=None):
+    path = (hooks_path or DSH_HOOKS).replace("\\", "/")
     return (f"\n{DSH_MARK}：用 DeepSeek Harness 自带的 Claude Code hooks 兼容插件，把事件转发给本机 bridge ----\n"
             f"- insert:\n"
             f"    - id: agent-buddy-hooks\n"
@@ -811,6 +819,125 @@ def dsh_alt_version():
 DSH_ALT_PROFILE = os.path.join(DSH_HOME, "profiles", "web")      # DSH Desktop 跑的是 web profile，不读 desktop
 DSH_BUNDLE = "agent-buddy-dsh-hooks"
 DSH_BUNDLE_DIR = os.path.join(DSH_HOME, "agent-buddy-bundle")
+
+# DSH Desktop Pro（bruc3van 版）：和上面的 DSH Desktop 安装在同一目录，但用独立 DSH home。
+# 它的 runtime 是 asar，不能用 node_modules 路径直接读版本；CLI 要用 Electron 以 Node 模式启动。
+DSH_PRO_HOME = os.path.expanduser(os.path.join("~", ".bruc3van-dsh-desktop", "enterprise", "dsh"))
+DSH_PRO_PROFILE = os.path.join(DSH_PRO_HOME, "profiles", "web")
+DSH_PRO_HOOKS = os.path.join(DSH_PRO_HOME, "agent-buddy-hooks.json")
+DSH_PRO_LAUNCHER = os.path.join(DSH_ALT_APP, "resources", "dsh-cli.mjs")
+DSH_PRO_ASAR = os.path.join(DSH_ALT_RUNTIME, "app.asar")
+
+
+def dsh_pro_home():
+    return DSH_PRO_HOME if os.path.exists(os.path.join(DSH_PRO_PROFILE, "package.json")) else None
+
+
+def asar_member(path, inner):
+    """读 asar 里的一个小文件。这里只需要 package.json；asar 头里是 pickle 长度 + JSON 索引。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+            if len(head) != 16:
+                return None
+            n = struct.unpack("<4I", head)[-1]
+            if not 0 < n < 20 * 1024 * 1024:
+                return None
+            root = json.loads(f.read(n))
+            node = root
+            for part in inner.strip("/").split("/"):
+                node = (node.get("files") or {}).get(part)
+                if node is None:
+                    return None
+            if "offset" not in node or "size" not in node:
+                return None
+            f.seek(16 + n + int(node["offset"]))
+            return f.read(int(node["size"]))
+    except (OSError, ValueError, TypeError, struct.error):
+        return None
+
+
+def dsh_pro_version():
+    data = asar_member(DSH_PRO_ASAR, "node_modules/@deepseek-ai/dsh/package.json")
+    try:
+        return json.loads(data).get("version") if data else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def dsh_pro_exe():
+    for name in ("DSH Desktop Pro.exe", "DSH Desktop.exe"):
+        p = os.path.join(DSH_ALT_APP, name)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def dsh_pro_cli(home):
+    if not IS_WIN:
+        return None
+    exe = dsh_pro_exe()
+    if not exe or not os.path.exists(DSH_PRO_LAUNCHER) or not os.path.exists(DSH_PRO_ASAR):
+        return None
+    env = os.environ.copy()
+    env.update(DSH_HOME=home, ELECTRON_RUN_AS_NODE="1",
+               DSH_DESKTOP_RUNTIME_ENTRY=os.path.join(DSH_PRO_ASAR, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"))
+    return [exe, DSH_PRO_LAUNCHER], env
+
+
+def dsh_pro_plugin_version(home, pkg):
+    try:
+        with open(os.path.join(home, "profiles", "web", "node_modules", *pkg.split("/"), "package.json"), encoding="utf-8") as f:
+            return json.load(f).get("version")
+    except (OSError, ValueError):
+        return None
+
+
+def dsh_pro_plugin(home):
+    """给 DSH Desktop Pro 的 web profile 安装和内核同版本的 hooks 插件。"""
+    ver = dsh_pro_version()
+    need = [p for p in (DSH_PLUGIN, DSH_PROTOCOL) if not dsh_pro_plugin_version(home, p) or (ver and dsh_pro_plugin_version(home, p) != ver)]
+    if not need:
+        return True
+    cli = dsh_pro_cli(home)
+    if not ver or not cli:
+        bad("DSH Desktop Pro：找不到打包的 dsh 命令行，装不了 hooks 插件")
+        return False
+    cmd, env = cli
+    info(f"DSH Desktop Pro：安装 {'、'.join(need)}@{ver}")
+    r = subprocess.run(cmd + ["plugin", "--profile", "web", "add", *(f"{p}@{ver}" for p in need)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+                       creationflags=NO_WINDOW if IS_WIN else 0)
+    if r.returncode:
+        bad("安装失败：" + (r.stderr or r.stdout).strip().splitlines()[-1][:160])
+        return False
+    return True
+
+
+def dsh_pro_hooks(on):
+    """DSH Desktop Pro 的独立 home：安装插件并把 hooks 配置写进它自己的 web profile。"""
+    home = dsh_pro_home()
+    if not home:
+        return True
+    if on and not dsh_pro_plugin(home):
+        return False
+    patch = os.path.join(home, "profiles", "web", "cordis.patch.yml")
+    changed, bk = dsh_patch_edit(patch, on, dsh_block(DSH_PRO_HOOKS))
+    want = dsh_hooks_json()
+    try:
+        with open(DSH_PRO_HOOKS, encoding="utf-8") as f:
+            have = f.read()
+    except OSError:
+        have = None
+    if on and have != want:
+        write_atomic(DSH_PRO_HOOKS, want)
+        changed = True
+    elif not on and have is not None:
+        os.remove(DSH_PRO_HOOKS)
+        changed = True
+    ok("DSH Desktop Pro hooks " + ("已写入" if on else "已移除") + ("（原文件已备份）" if bk else "")
+       + ("；完全退出 DSH Desktop Pro 再打开生效" if on else ""))
+    return True
 
 
 def dsh_alt_installed():
@@ -930,7 +1057,7 @@ def dsh_patch_files():
     return [os.path.join(root, d, "cordis.patch.yml") for d in profs] or [DSH_PATCH]
 
 
-def dsh_patch_edit(path, on):
+def dsh_patch_edit(path, on, block=None):
     """在一个 cordis.patch.yml 末尾加上 / 去掉本项目那一段；返回 (改了没有, 备份文件)。"""
     try:
         with open(path, encoding="utf-8-sig") as f:
@@ -939,7 +1066,7 @@ def dsh_patch_edit(path, on):
         text = ""
     new = re.sub(rf"\n?{re.escape(DSH_MARK)}：.*?{re.escape(DSH_MARK)} 结束 ----\n?", "", text, flags=re.S)
     if on:
-        new = (new.rstrip("\n") + "\n" if new.strip() else "") + dsh_block()
+        new = (new.rstrip("\n") + "\n" if new.strip() else "") + (block or dsh_block())
     if new == text:
         return False, None
     bk = backup(path, "install" if on else "uninstall")
@@ -954,13 +1081,15 @@ def deepseek_hooks(on):
     """DeepSeek Harness（dsh）：写一份 Claude Code 格式的 hooks.json，并在每个 profile 的 cordis.patch.yml 末尾挂上
     dsh-hooks-claude-code 插件指向它。没装 dsh 就跳过。前后用标记行包起来，移除时只删这一段。"""
     desktop = os.path.exists(DSH_DESKTOP_CLI)
-    if not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop:
+    pro = dsh_pro_home()
+    if not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop and not pro:
         info("没装 DeepSeek Harness（dsh），跳过")
         return True
+    pro_ok = dsh_pro_hooks(on) if pro else True                 # DSH Desktop Pro（独立 home 的 web profile）
     alt_ok = dsh_alt_hooks(on) if dsh_alt_version() else True  # DSH Desktop（web profile）走组合包
-    if not desktop and not shutil.which("dsh") and dsh_alt_version():
-        return alt_ok                                          # 只有 DSH Desktop，没有官方桌面版 / 命令行版
-    return deepseek_hooks_official(on) and alt_ok
+    official = desktop or bool(shutil.which("dsh")) or os.path.isdir(DSH_HOME)
+    official_ok = deepseek_hooks_official(on) if official else True
+    return official_ok and alt_ok and pro_ok
 
 
 def deepseek_hooks_official(on):
@@ -1061,6 +1190,26 @@ def status():
             (ok if n == len(CODEX_EVENTS) else bad)(f"Codex hooks：{n}/{len(CODEX_EVENTS)}")
         except (OSError, tomllib.TOMLDecodeError):
             bad("Codex hooks：读不了 ~/.codex/config.toml")
+    pro = dsh_pro_home()
+    if pro:
+        ver = dsh_pro_version()
+        plug = dsh_pro_plugin_version(pro, DSH_PLUGIN)
+        proto = dsh_pro_plugin_version(pro, DSH_PROTOCOL)
+        patch = os.path.join(pro, "profiles", "web", "cordis.patch.yml")
+        try:
+            with open(patch, encoding="utf-8-sig") as f:
+                hooked = DSH_MARK in f.read()
+        except OSError:
+            hooked = False
+        hooked = hooked and os.path.exists(DSH_PRO_HOOKS)
+        if not hooked:
+            bad("DSH Desktop Pro hooks：没有注册（buddy hooks on）")
+        elif not plug or not proto:
+            bad("DSH Desktop Pro hooks：缺 hooks 插件（buddy hooks on）")
+        elif ver and (plug != ver or proto != ver):
+            bad(f"DSH Desktop Pro 内核已更新到 {ver}，hooks 插件还是 {plug}（buddy hooks on 更新，再重启）")
+        else:
+            ok(f"DSH Desktop Pro hooks：已注册，插件 {plug}")
     alt = dsh_alt_version()
     if alt:
         have, plug = dsh_alt_installed()
@@ -1088,7 +1237,7 @@ def status():
             bad(f"DeepSeek Harness 桌面版已更新到 {dsh_desktop_version()}，hooks 插件还是 {dsh_plugin_version(DSH_PLUGIN)}，"
                 "加载不了（buddy hooks on 更新，再重启桌面版）")
         (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else "没有（buddy hooks on）"))
-    if alt or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
+    if alt or pro or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
         key = os.environ.get("DEEPSEEK_API_KEY") or os.path.exists(os.path.join(STATE, "deepseek_key"))
         info("DeepSeek 余额 / 用量：从 magpie 读" + ("；没开 magpie 时用 API Key 查余额" if key else "（没开 magpie 时可设 DEEPSEEK_API_KEY 查余额）"))
     try:
@@ -1247,6 +1396,9 @@ def main():
     au.add_argument("onoff", choices=["on", "off"])
     hk = sub.add_parser("hooks")
     hk.add_argument("onoff", choices=["on", "off"])
+    ag = sub.add_parser("agents")
+    ag.add_argument("agent", nargs="?", choices=["claude", "codex", "deepseek"])
+    ag.add_argument("onoff", nargs="?", choices=["on", "off"])
     fl = sub.add_parser("flash")
     fl.add_argument("--build", action="store_true", help="先用 arduino-cli 编译当前代码")
     fl.add_argument("--erase", action="store_true", help="先整片擦除（清空板子上的设置、Wi-Fi）")
@@ -1281,6 +1433,19 @@ def main():
     if a.cmd == "hooks":
         on = a.onoff == "on"
         return 0 if claude_hooks(on) & codex_hooks(on) & deepseek_hooks(on) else 1
+    if a.cmd == "agents":
+        if a.agent and not a.onoff:
+            bad("用法：buddy agents [claude|codex|deepseek on|off]")
+            return 1
+        try:
+            path = "/agents" if not a.agent else f"/agents?{a.agent}={1 if a.onoff == 'on' else 0}"
+            r = json.loads(http("GET" if not a.agent else "POST", path))
+        except Exception:  # noqa: BLE001
+            bad("bridge 未运行或串口未连接")
+            return 1
+        names = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek"}
+        out(" · ".join(f"{names[k]}：{'开' if r['agents'][k] else '关'}" for k in names))
+        return 0
     if a.cmd == "flash":
         return 0 if flash(a.port, a.build, a.erase) else 1
     if a.cmd == "build":

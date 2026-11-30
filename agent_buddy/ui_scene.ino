@@ -343,14 +343,17 @@ void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
   pxMarquee(line, x + 5, SC_Y + SC_H - 7, lc, 1, w - 10);
 }
 
-// 三个 Agent 按「忙不忙」排序（等确认 > 干活 > 出错 > 完成 > 待命 > 未连接），一样忙时 Claude → Codex → DeepSeek
+// 启用的 Agent 按「忙不忙」排序（等确认 > 干活 > 出错 > 完成 > 待命 > 未连接），一样忙时 Claude → Codex → DeepSeek
 int agPri(int m) { return m == M_WAITING ? 5 : (m == M_WORKING || m == M_THINKING || m == M_COMPACT) ? 4 : m == M_ERROR ? 3 : m == M_DONE ? 2 : m == M_OFFLINE ? 0 : 1; }
-void agOrder(int ord[3]) {
-  for (int i = 0; i < 3; i++) ord[i] = i;
-  for (int i = 1; i < 3; i++)
+int agOrder(int ord[AG_N]) {
+  int n = 0;
+  for (int i = 0; i < AG_N; i++)
+    if (agOn(i)) ord[n++] = i;
+  for (int i = 1; i < n; i++)
     for (int j = i; j > 0 && agPri(agMode(ord[j])) > agPri(agMode(ord[j - 1])); j--) {
       int t = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = t;
     }
+  return n;
 }
 
 void drawMonitor(uint32_t now) {
@@ -358,9 +361,10 @@ void drawMonitor(uint32_t now) {
   gfx->fillRect(MON_X + MON_W / 2 - 8, MON_Y + MON_H, 16, DESK_Y - 6 - MON_Y - MON_H, P_EDGE);  // 支架
   gfx->fillRect(MON_X + MON_W / 2 - 24, DESK_Y - 6, 48, 6, P_EDGE);
   // 最忙的两个都在干活（含等确认）：左右分屏；否则显示最忙的那个
-  int ord[3];
-  agOrder(ord);
-  bool both = agPri(agMode(ord[0])) >= 4 && agPri(agMode(ord[1])) >= 4;
+  int ord[AG_N];
+  int n = agOrder(ord);
+  if (!n) return;
+  bool both = n >= 2 && agPri(agMode(ord[0])) >= 4 && agPri(agMode(ord[1])) >= 4;
   int a0 = ord[0], md = agMode(a0);
   gfx->fillRect(SC_X, SC_Y, SC_W, SC_H, md == M_OFFLINE ? 0x0000 : 0x0841);
   monShow = both ? MON_SPLIT : a0;  // 迷你雷达在 monitorPane 里改成 MON_RADAR
@@ -451,7 +455,7 @@ String doneSummary(int cl, int cx, int ds, const char *when) {
   int n[3] = {cl, cx, ds}, who = 0, total = 0;
   String parts;
   for (int a = 0; a < 3; a++) {
-    if (!n[a]) continue;
+    if (!agOn(a) || !n[a]) continue;
     who++;
     total += n[a];
     parts += String(parts.length() ? " · " : "") + agName(a) + " " + n[a];
@@ -459,7 +463,7 @@ String doneSummary(int cl, int cx, int ds, const char *when) {
   if (!who) return "";
   if (who == 1)
     for (int a = 0; a < 3; a++)
-      if (n[a]) return String(when) + " " + agName(a) + " 完成了 " + n[a] + " 个任务";
+      if (agOn(a) && n[a]) return String(when) + " " + agName(a) + " 完成了 " + n[a] + " 个任务";
   return String(when) + "完成 " + total + " 个任务（" + parts + "）";
 }
 
@@ -474,7 +478,7 @@ void drawGreeting(uint32_t now) {
   // 气泡底边离 Clawd 头顶（约 y=160）留出一条尾巴的长度，尾巴尖落在头顶正上方（Clawd 中线 x=100）
   int x = 14, y = 94;
   pxPanel(x, y, w, 50, P_PANEL, P_DIM, false);  // 和其它气泡一样：深色底、细边
-  pxBubbleTail(106, y + 50, P_DIM);  // 尾巴尖在 x≈100
+  if (agOn(0)) pxBubbleTail(106, y + 50, P_DIM);  // 尾巴尖在 x≈100（Claude 关掉后不留一条指向空处的尾巴）
   pxText(l1, x + 12, y + 21, P_TEXT, 1);
   pxText(l2, x + 12, y + 40, backWait ? C_CLAUDE : P_DIM, 1);
 }
@@ -505,23 +509,30 @@ void dockBalLine(int x, int y, int w) {
   pxText(b, x + w - pxW(b, 1), y, !dsBal.length() ? P_DIM : (dsBalOk ? P_GREEN : P_RED), 1);
 }
 
-// 底栏：Claude / Codex / DeepSeek 固定顺序各一张卡。上行是状态（干活时右边是用时），下行是额度条（DeepSeek 是余额）
-const int DOCK_X[3] = {8, 165, 322}, DOCK_W = 150;
+// 底栏：启用的 Agent 按固定顺序平分一行。上行是状态（干活时右边是用时），下行是额度条（DeepSeek 是余额）
+void dockRect(int k, int n, int &x, int &w) {
+  const int total = 464, gap = n == 3 ? 7 : 10;  // 三个全开时和原布局一致：x=8/165/322，宽 150
+  w = (total - (n - 1) * gap) / n;
+  x = 8 + k * (w + gap);
+}
 
 void drawDock(uint32_t now) {
-  for (int a = 0; a < 3; a++) {
-    int x = DOCK_X[a], m = agMode(a);
+  int list[AG_N], n = agList(list);
+  for (int k = 0; k < n; k++) {
+    int a = list[k], x, w;
+    dockRect(k, n, x, w);
+    int m = agMode(a);
     bool busy = m == M_THINKING || m == M_WORKING || m == M_COMPACT;
     bool wait = m == M_WAITING, flash = wait && (now / 400) % 2;
-    pxPanel(x, DOCK_Y, DOCK_W, DOCK_H, P_PANEL, wait ? (flash ? agHi(a) : agColor(a)) : P_EDGE, true);  // 等你确认：边框闪
+    pxPanel(x, DOCK_Y, w, DOCK_H, P_PANEL, wait ? (flash ? agHi(a) : agColor(a)) : P_EDGE, true);  // 等你确认：边框闪
     String t = m == M_OFFLINE ? String("未连接") : agLabel(a), tm;
     uint32_t ts = agTurnStart(a);
     if ((busy || wait) && ts) tm = fmtClock((now - ts) / 1000);
     int tw = tm.length() ? pxW(tm, 1) + 6 : 0;
-    if (tm.length()) pxText(tm, x + DOCK_W - 10 - pxW(tm, 1), DOCK_Y + 17, P_DIM, 1);
-    pxMarquee(t, x + 10, DOCK_Y + 17, wait ? agHi(a) : (busy ? P_TEXT : P_DIM), 1, DOCK_W - 20 - tw);
-    if (a == 2) dockBalLine(x + 10, DOCK_Y + 34, DOCK_W - 20);
-    else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x + 10, DOCK_Y + 34, DOCK_W - 20);
+    if (tm.length()) pxText(tm, x + w - 10 - pxW(tm, 1), DOCK_Y + 17, P_DIM, 1);
+    pxMarquee(t, x + 10, DOCK_Y + 17, wait ? agHi(a) : (busy ? P_TEXT : P_DIM), 1, w - 20 - tw);
+    if (a == 2) dockBalLine(x + 10, DOCK_Y + 34, w - 20);
+    else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x + 10, DOCK_Y + 34, w - 20);
   }
 }
 
@@ -541,7 +552,7 @@ void drawHomeScene(uint32_t now) {
   drawHomeTopBar(now);
   drawWindow(now);
   drawLamp();
-  drawAquarium(now);
+  if (agOn(2)) drawAquarium(now);
   // 桌子
   gfx->fillRect(0, DESK_Y, 480, 8, S_WOOD);
   gfx->fillRect(0, DESK_Y, 480, 2, S_WOOD_HI);
@@ -549,7 +560,7 @@ void drawHomeScene(uint32_t now) {
   drawDeskProps(now);
   drawMonitor(now);
   if (lampOn()) lampLight();
-  drawCodexAt(372, DESK_Y, 1, cxMode, now);  // Codex 站在显示器和台灯之间（ui_codex.ino）
+  if (agOn(1)) drawCodexAt(372, DESK_Y, 1, cxMode, now);  // Codex 站在显示器和台灯之间（ui_codex.ino）
   // 喜鹊站在显示器上：有新的路由请求就扇一下翅膀，平时每 8 秒点头一次
   uint32_t tn = 0;
   for (Trip &T : trips)
@@ -557,26 +568,36 @@ void drawHomeScene(uint32_t now) {
   if (tn != lastTripN || now - sceneFlapAt > 8000) sceneFlapAt = now;
   lastTripN = tn;
   drawBirdPx2(wag28[wagFrame(now, sceneFlapAt)], WAG28_SIZE, MON_X + MON_W - 62, MON_Y - 52, magpieOnline ? P_TEXT : P_DIM);
-  drawSceneClawd(now);
+  if (agOn(0)) drawSceneClawd(now);
   drawGreeting(now);
   drawDock(now);
 }
 
 void sceneTap(int x, int y) {
   if (y >= DOCK_Y) {  // 底栏：点哪张卡进哪个 Agent
-    buddyAgent = x < DOCK_X[1] - 4 ? 0 : (x < DOCK_X[2] - 4 ? 1 : 2);
-    setScreen(SCR_BUDDY);
-  } else if (x >= MON_X + MON_W - 70 && x < MON_X + MON_W && y < MON_Y + 10) {
+    int list[AG_N], n = agList(list);
+    for (int k = 0; k < n; k++) {
+      int cx, cw;
+      dockRect(k, n, cx, cw);
+      if (x >= cx && x < cx + cw) {
+        buddyAgent = list[k];
+        setScreen(SCR_BUDDY);
+        return;
+      }
+    }
+    return;
+  }
+  if (x >= MON_X + MON_W - 70 && x < MON_X + MON_W && y < MON_Y + 10) {
     setScreen(SCR_MAGPIE);  // 喜鹊
-  } else if (x >= TK_X - 4 && y < TK_Y + TK_H + 7) {
+  } else if (agOn(2) && x >= TK_X - 4 && y < TK_Y + TK_H + 7) {
     buddyAgent = 2;  // 鱼缸里的小鲸鱼：DeepSeek
     setScreen(SCR_BUDDY);
-  } else if (x >= 344 && x < 404 && y >= 140 && y < DESK_Y + 4) {
+  } else if (agOn(1) && x >= 344 && x < 404 && y >= 140 && y < DESK_Y + 4) {
     buddyAgent = 1;  // Codex
     setScreen(SCR_BUDDY);
   } else if (x >= 404 && y >= RIM_AY - 16 && y < DESK_Y) {
     lampOverride = lampOn() ? 0 : 1;  // 台灯
-  } else if (x >= 56 && x < 146 && y >= 140) {
+  } else if (agOn(0) && x >= 56 && x < 146 && y >= 140) {
     buddyAgent = 0;
     setScreen(SCR_BUDDY);  // 点 Clawd 进 Agent Buddy 页（戳它的效果留在 Buddy 页里）
   } else if (x >= MON_X && x < MON_X + MON_W) {  // 显示器：显示的是什么，就进什么
@@ -584,9 +605,11 @@ void sceneTap(int x, int y) {
       setScreen(SCR_RADAR);
       return;
     }
-    if (monShow == MON_SPLIT) buddyAgent = monSplit[x >= SC_X + SC_W / 2 ? 1 : 0];  // 分屏：点哪半边进哪个
-    else buddyAgent = monShow;
-    setScreen(SCR_BUDDY);
+    int a = monShow == MON_SPLIT ? monSplit[x >= SC_X + SC_W / 2 ? 1 : 0] : monShow;  // 分屏：点哪半边进哪个
+    if (a >= 0 && a < AG_N && agOn(a)) {
+      buddyAgent = a;
+      setScreen(SCR_BUDDY);
+    }
   }
 }
 
@@ -628,21 +651,27 @@ SbTime sbTime() {
 
 void sbSleepers(int clawdX, int codexX, int base, int u, uint32_t now) {
   int oU = U, oCX = CX, oBASE = BASE;
-  U = u; CX = clawdX; BASE = base;
-  Pose p;
-  p.eye = 4;
-  p.squash = (int)(sinf(now / 1200.0f) + 1);
-  p.color = mode == M_OFFLINE ? C_GREY : C_CLAUDE;
-  drawClawd(p);
-  U = oU; CX = oCX; BASE = oBASE;
-  CxPose cp = codexPose(cxMode == M_OFFLINE ? M_OFFLINE : M_SLEEP, now, 1);
-  drawCodex(codexX, base, 1, cp);
-  drawCodexFace(codexX - 16, base - 39, 1, cp.face, now, cp.grey);
-  DsPose dp = dsPose(dsMode == M_OFFLINE ? M_OFFLINE : M_SLEEP, now, 1);
-  drawWhale(clawdX + 100, base, 1, dp, now);  // 小鲸鱼趴在同一张卡片右边
+  if (agOn(0)) {
+    U = u; CX = clawdX; BASE = base;
+    Pose p;
+    p.eye = 4;
+    p.squash = (int)(sinf(now / 1200.0f) + 1);
+    p.color = mode == M_OFFLINE ? C_GREY : C_CLAUDE;
+    drawClawd(p);
+    U = oU; CX = oCX; BASE = oBASE;
+  }
+  if (agOn(1)) {
+    CxPose cp = codexPose(cxMode == M_OFFLINE ? M_OFFLINE : M_SLEEP, now, 1);
+    drawCodex(codexX, base, 1, cp);
+    drawCodexFace(codexX - 16, base - 39, 1, cp.face, now, cp.grey);
+  }
+  if (agOn(2)) {
+    DsPose dp = dsPose(dsMode == M_OFFLINE ? M_OFFLINE : M_SLEEP, now, 1);
+    drawWhale(clawdX + 100, base, 1, dp, now);  // 小鲸鱼趴在同一张卡片右边
+  }
   uint32_t z1 = now % 2400, z2 = (now + 1200) % 2400;
-  pxText("z", clawdX + 6 * u + z1 / 200, base - 10 * u - z1 / 100, P_DIM, 1);
-  pxText("z", codexX + 18 + z2 / 200, base - 30 - z2 / 100, P_DIM, 1);
+  if (agOn(0)) pxText("z", clawdX + 6 * u + z1 / 200, base - 10 * u - z1 / 100, P_DIM, 1);
+  if (agOn(1)) pxText("z", codexX + 18 + z2 / 200, base - 30 - z2 / 100, P_DIM, 1);
 }
 
 // magpie：一只停着的小喜鹊，每隔 6 秒摆一下尾巴
@@ -719,20 +748,22 @@ void drawStandbyClock(uint32_t now) {
   gfx->fillRect(237, FC_Y + FC_H / 2 + 16, 6, 6, dot);
   sbSleepers(90, 420, FC_Y, 4, now);
   sbMagpie(362, FC_Y - 26, now);
-  // 离座时是远看：Claude / Codex / DeepSeek 固定三列，每列一行额度（DeepSeek 是余额）+ 一行 16px 大字「完成 N 个」；
+  // 离座时是远看：启用的 Agent 平分一行，每列一行额度（DeepSeek 是余额）+ 一行 16px 大字「完成 N 个」；
   // 等你确认的那一列边框闪，大字换成「等你确认」
-  const int SB_X[3] = {20, 172, 324}, SB_W = 136;
-  for (int a = 0; a < 3; a++) {
-    int x = SB_X[a], m = agMode(a);
+  int list[AG_N], an = agList(list);
+  const int total = 440, gap = 16;
+  int sw = an ? (total - (an - 1) * gap) / an : total;
+  for (int k = 0; k < an; k++) {
+    int a = list[k], x = 20 + k * (sw + gap), m = agMode(a);
     bool wait = m == M_WAITING;
     if (wait) {
       uint16_t c = (now / 400) % 2 ? agHi(a) : agColor(a);
-      for (int k = 0; k < 2; k++) gfx->drawRect(x - 8 + k, 206 + k, SB_W + 16 - 2 * k, 62 - 2 * k, c);
+      for (int k2 = 0; k2 < 2; k2++) gfx->drawRect(x - 8 + k2, 206 + k2, sw + 16 - 2 * k2, 62 - 2 * k2, c);
     }
-    if (a == 2) dockBalLine(x, 226, SB_W);
-    else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x, 226, SB_W);
-    int n = doneDay == t.days ? doneToday[a] : 0;
-    String d = m == M_OFFLINE ? String("未连接") : wait ? String("等你确认") : n ? "完成 " + String(n) + " 个" : String("今天还没完成");
-    pxU(d, x, 254, wait ? agHi(a) : (n ? P_TEXT : P_DIM));
+    if (a == 2) dockBalLine(x, 226, sw);
+    else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x, 226, sw);
+    int dn = doneDay == t.days ? doneToday[a] : 0;
+    String d = m == M_OFFLINE ? String("未连接") : wait ? String("等你确认") : dn ? "完成 " + String(dn) + " 个" : String("今天还没完成");
+    pxU(d, x, 254, wait ? agHi(a) : (dn ? P_TEXT : P_DIM));
   }
 }

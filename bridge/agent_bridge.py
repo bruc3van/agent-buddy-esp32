@@ -89,9 +89,50 @@ usage = {}     # h5, h5r, d7, d7r, model
 magpie_usage_at = 0  # 最近一次从 magpie 拿到 Claude 额度的时间；5 分钟内以它为准，忽略 statusline
 last_event_ts = {"claude": time.time(), "codex": time.time(), "deepseek": time.time()}  # 每个 Agent 最近一次事件
 AGENT_NAME = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek"}
+AGENT_ORDER = ("claude", "codex", "deepseek")
+agent_mask = 0b111  # 板子 设置 → 伙伴 里启用了哪些 Agent（CFG 同步）；bit0/1/2 = Claude/Codex/DeepSeek
+agent_mask_seq = 0  # 每次变更加一：pump 据此立刻全量重发，开关马上生效
 SFX_PREFIX = {"codex": "c", "deepseek": "d"}  # 板子上每个 Agent 一套音色：音效名前加这个前缀
 done_n = {"claude": 0, "codex": 0, "deepseek": 0}  # bridge 启动以来每个 Agent 收到几次 Stop；板子按增量记「今天完成」，汇总状态会把并发完成合并掉
 last_done = {}  # 每个 Agent 最近一次完成：(时刻, 这一轮用了几秒, 项目名)
+
+
+def agent_enabled(agent):
+    return bool(agent_mask & (1 << AGENT_ORDER.index(agent)))
+
+
+def first_enabled_agent():
+    return next((a for a in AGENT_ORDER if agent_enabled(a)), "claude")
+
+
+def agent_states():
+    return {a: agent_enabled(a) for a in AGENT_ORDER}
+
+
+def set_agent_mask(mask):
+    """应用板子上的 Agent 开关：关掉的人不再收 hooks / 发状态；旧会话一起清掉，重新打开时不会冒出几小时前的状态。"""
+    global agent_mask, agent_mask_seq
+    mask &= 0b111
+    if not mask or mask == agent_mask:
+        return False
+    was_ds = agent_enabled("deepseek")
+    agent_mask = mask
+    agent_mask_seq += 1
+    if agent_enabled("deepseek") and not was_ds and "ds_wake" in globals():
+        ds_wake.set()  # 刚重新打开：立刻查余额，不用等下一轮 5 分钟轮询
+    with lock:
+        gone = [sid for sid, s in sessions.items() if not agent_enabled(s.get("agent", "claude"))]
+        for sid in gone:
+            sessions.pop(sid, None)
+        for a in AGENT_ORDER:
+            if not agent_enabled(a):
+                last_event_ts[a] = time.time()
+    for sid in gone:
+        forget(sid)
+    with say_q.mutex:  # 关掉后还没轮到念的播报也过时了，直接不念
+        say_q.queue.clear()
+    log("Agent 开关：", " · ".join(f"{AGENT_NAME[a]}{'开' if agent_enabled(a) else '关'}" for a in AGENT_ORDER))
+    return True
 
 
 _log_lock = threading.Lock()
@@ -331,7 +372,7 @@ def audio_tick():
                 alert_at[sid] = now
                 alert_n[sid] = alert_n.get(sid, 0) + 1
                 _sfx(SFX_PREFIX.get(waiting[sid], "") + "alert")
-    if h5 is None:
+    if h5 is None or not agent_enabled("claude"):
         return
     left = 100 - h5
     if left > 30:
@@ -418,9 +459,9 @@ def act_loop(link):
             now = time.time()
             with alock:
                 done = list(done_times)
-            n_done = sum(1 for t, _ in done if t > now - away_max)
-            n_cx = sum(1 for t, a in done if t > now - away_max and a == "codex")
-            n_ds = sum(1 for t, a in done if t > now - away_max and a == "deepseek")
+            n_done = sum(1 for t, a in done if t > now - away_max and agent_enabled(a))
+            n_cx = sum(1 for t, a in done if t > now - away_max and a == "codex" and agent_enabled(a))
+            n_ds = sum(1 for t, a in done if t > now - away_max and a == "deepseek" and agent_enabled(a))
             n_cl = n_done - n_cx - n_ds
             with lock:  # 与屏幕一致：按时间衰减后的状态算
                 n_wait = sum(1 for x in sessions.values() if effective(x, now) == "waiting")
@@ -451,6 +492,8 @@ DSH_STEP = {"Read": "正在读取文件", "read_image": "正在读取图片", "W
 
 
 def handle_hook(ev, agent="claude"):
+    if not agent_enabled(agent):
+        return  # 板子的 设置 → 伙伴 里关掉了：事件、提醒和计数都不进bridge
     name = ev.get("hook_event_name", "")
     sid = ev.get("session_id") or "default"
     now = time.time()
@@ -1173,6 +1216,7 @@ def pump(link):
     last_cx, last_cx_at, last_cxu = None, 0, None
     last_ds, last_ds_at, last_dsu = None, 0, None
     was_connected, last_full, last_hello = False, time.time(), 0
+    last_mask_seq = -1
     while True:
         connected = link.ensure()
         if connected and connected != was_connected:  # 新连上、或 USB / Wi-Fi 换了：全量重发
@@ -1189,20 +1233,25 @@ def pump(link):
         was_connected = connected
         if connected:
             now = time.time()
+            if agent_mask_seq != last_mask_seq:  # Agent 开关变了：马上按新的一组全量重发
+                last_state, last_usage_sent, last_usage = None, 0, None
+                last_cx, last_cxu = None, None
+                last_ds, last_dsu = None, None
+                last_mask_seq = agent_mask_seq
             if now - last_full > FULL_RESEND:
                 last_state, last_cxu, last_dsu, last_full = None, None, None, now
-            st = aggregate()
+            st = aggregate() if agent_enabled("claude") else None
             ok = True
-            if st != last_state:
+            if st is not None and st != last_state:
                 ok = link.send({"t": "state", **st})
                 if ok:
                     last_state = st
-            cx = aggregate("codex")
-            if ok and (cx != last_cx or now - last_cx_at > 5):  # Codex：同样的字段，消息类型 cx
+            cx = aggregate("codex") if agent_enabled("codex") else None
+            if cx is not None and ok and (cx != last_cx or now - last_cx_at > 5):  # Codex：同样的字段，消息类型 cx
                 if link.send({"t": "cx", **cx}):
                     last_cx, last_cx_at = cx, now
-            ds = aggregate("deepseek")
-            if ok and (ds != last_ds or now - last_ds_at > 5):  # DeepSeek：同样的字段，消息类型 ds（旧固件不认识，直接忽略）
+            ds = aggregate("deepseek") if agent_enabled("deepseek") else None
+            if ds is not None and ok and (ds != last_ds or now - last_ds_at > 5):  # DeepSeek：同样的字段，消息类型 ds（旧固件不认识，直接忽略）
                 if link.send({"t": "ds", **ds}):
                     last_ds, last_ds_at = ds, now
             with lock:
@@ -1210,13 +1259,13 @@ def pump(link):
                 cxu = {k: v for k, v in codex_usage.items() if k != "_at"}
                 dsu = dict(ds_balance)
             cur = {k: u[k] for k in ("h5", "h5r", "d7", "d7r", "model") if k in u}
-            if ok and "h5" in u and (cur != last_usage or now - last_usage_sent > 60):  # 变了立刻发
+            if ok and agent_enabled("claude") and "h5" in u and (cur != last_usage or now - last_usage_sent > 60):  # 变了立刻发
                 ok = link.send({"t": "usage", **cur})
                 if ok:
                     last_usage_sent, last_usage = now, cur
-            if ok and cxu and cxu != last_cxu and link.send({"t": "cusage", **cxu}):
+            if ok and agent_enabled("codex") and cxu and cxu != last_cxu and link.send({"t": "cusage", **cxu}):
                 last_cxu = cxu
-            if ok and dsu and dsu != last_dsu and link.send({"t": "dsusage", **dsu}):
+            if ok and agent_enabled("deepseek") and dsu and dsu != last_dsu and link.send({"t": "dsusage", **dsu}):
                 last_dsu = dsu
             audio_tick()
             if ok and now - last_ping > 2:
@@ -1273,7 +1322,7 @@ def deepseek_loop():
         key = deepseek_key()
         forced = ds_wake.is_set()
         ds_wake.clear()
-        if key and (forced or time.time() - ds_magpie_at > 600):
+        if agent_enabled("deepseek") and key and (forced or time.time() - ds_magpie_at > 600):
             try:
                 req = urllib.request.Request("https://api.deepseek.com/user/balance",
                                              headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
@@ -1898,6 +1947,8 @@ def device_line(line, src="usb"):
                              mute=bool(cfg["mute"]), dsec=int(cfg["dsec"]),
                              greet=bool(cfg.get("greet", 1)), mmute=bool(cfg.get("mmute", 1)),
                              talk=bool(cfg.get("talk", 0)))
+            if "agents" in cfg:
+                set_agent_mask(int(cfg.get("agents") or 0))
         except (ValueError, KeyError, TypeError):
             pass
     elif line.startswith((b"PERF", b"SCAN", b"MIC", b"SPK", b"RADAR", b"BAT")):
@@ -2143,6 +2194,21 @@ class Handler(BaseHTTPRequestHandler):
                 link.send({"t": "ui", **cmd})
                 audio_cfg.update({k: (v if k == "dsec" else bool(v)) for k, v in cmd.items()})
             self._json(audio_cfg)
+        elif path == "/agents":  # Agent 开关：/agents?claude=0&codex=1&deepseek=1，或 mask=6（转给板子保存）
+            mask = agent_mask
+            if q.get("mask", [""])[0].isdigit():
+                mask = int(q["mask"][0]) & 0b111
+            for i, name in enumerate(AGENT_ORDER):
+                if q.get(name, [""])[0] in ("0", "1"):
+                    mask = (mask | (1 << i)) if q[name][0] == "1" else (mask & ~(1 << i))
+            if not mask:
+                raise ValueError("至少保留一个 Agent")
+            if mask != agent_mask:
+                if not link.send({"t": "ui", "agents": mask}):
+                    self._reply(503, "串口未连接")
+                    return
+                set_agent_mask(mask)
+            self._json({"mask": agent_mask, "agents": agent_states()})
         elif path == "/reset":  # 调试 / 录屏：清空所有会话，画面回到待命
             with lock:
                 gone = list(sessions)
@@ -2151,8 +2217,10 @@ class Handler(BaseHTTPRequestHandler):
                 forget(sid)
             self._reply(200, "ok")
         elif path == "/back":  # 测试：模拟离开 25 分钟后回来
-            link.send({"t": "back", "a": 1500, "d": 3, "w": 1})
-            say("欢迎回来，你离开了25分钟，Claude 完成了3个任务，有1个在等你确认")
+            a = first_enabled_agent()
+            link.send({"t": "back", "a": 1500, "d": 3 if a == "claude" else 0, "c": 3 if a == "codex" else 0,
+                       "s": 3 if a == "deepseek" else 0, "w": 1})
+            say(f"欢迎回来，你离开了25分钟，{AGENT_NAME[a]} 完成了3个任务，有1个在等你确认")
             self._reply(200, "ok")
         elif path == "/say":  # 测试：/say?text=你好
             say(q.get("text", ["你好，我是 Agent Buddy"])[0][:200])
@@ -2171,6 +2239,8 @@ class Handler(BaseHTTPRequestHandler):
                         "application/json; charset=utf-8")
         elif path == "/record":
             self._json(rec.status)
+        elif path == "/agents":
+            self._json({"mask": agent_mask, "agents": agent_states()})
         else:
             self._reply(404, "not found")
 

@@ -9,7 +9,7 @@ volatile uint32_t micStartleAt = 0, micLastSoundMs = 0, micLastOnsetMs = 0, micO
 volatile uint32_t micOnsets[8] = {0};  // 最近 8 个节拍点的时间
 
 // ---------- 设置（ui_settings.ino，存 NVS；声音相关的会经串口 "CFG {...}" 同步给 bridge）----------
-#define FW_VERSION "v4.4"
+#define FW_VERSION "v4.5"
 bool cfgSfx = true;       // 提示音
 bool cfgVoice = false;    // 语音播报（默认关：只响提示音 + 屏幕文字）
 bool spkMute = false;     // 静音（音量保留）
@@ -22,8 +22,8 @@ uint32_t cxSwitchAt = 0;  // 点了切换 Codex 账号、还没收到 bridge 回
 uint32_t qRefAt = 0;  // 点额度卡要求刷新的时刻（等 bridge 回 qref，最多 15 秒），0 = 没在刷新
 int qRefAg = -1;      // 刷新的是哪个 Agent 的额度：0 Claude / 1 Codex / 2 DeepSeek
 inline bool qRefreshing(int a) { return qRefAt && qRefAg == a && millis() - qRefAt < 15000; }
-int setScroll[6] = {0}, setContentH[6] = {0};  // 设置页各分区的滚动位置 / 内容高度（配对请求到来时 net_link.ino 要滚回顶部）
-int setSec = 0;           // 设置页当前分区：0 声音 / 1 Wi-Fi / 2 显示 / 3 雷达 / 4 关于 / 5 电脑
+int setScroll[7] = {0}, setContentH[7] = {0};  // 设置页各分区的滚动位置 / 内容高度（配对请求到来时 net_link.ino 要滚回顶部）
+int setSec = 0;           // 设置页当前分区：0 声音 / 1 连接 / 2 显示 / 3 雷达 / 4 关于 / 5 旧的电脑 / 6 伙伴
 bool clockPinned = false, clockDismissed = false;  // 待机时钟：手动打开 / 这次离开里手动关掉了（ui_scene.ino）
 int txtClipL = 0, txtClipR = 480, txtClipT = 0, txtClipB = 32767;  // 文字缓存绘制的裁剪范围（跑马灯、翻页钟用，ui_textcache.ino）；默认下边界不限，由当前画布高度兜底（路由列表缓存图高于 272）
 int homeDateX = 0;        // 首页状态栏日期时钟的起点 x，0 表示还没画过
@@ -33,6 +33,44 @@ bool cfgMeetMute = true;   // 有人说话 / 开会时不播报语音
 bool cfgGreet = true;      // 离开回来时打招呼
 bool cfgClock = true;      // 离开电脑时首页显示待机时钟
 bool cfgShowAcct = false;  // 显示完整账号（邮箱）；默认打码，拍照 / 录屏不露邮箱
+
+// ---------- Agent 开关（设置 → 伙伴，存 NVS；bit0 Claude / bit1 Codex / bit2 DeepSeek）----------
+const int AG_N = 3;
+bool cfgAgOn[AG_N] = {true, true, true};
+inline bool agOn(int a) { return a >= 0 && a < AG_N && cfgAgOn[a]; }
+inline int agMask() {
+  int m = 0;
+  for (int i = 0; i < AG_N; i++)
+    if (cfgAgOn[i]) m |= 1 << i;
+  return m;
+}
+inline int agEnabledN() {
+  int n = 0;
+  for (int i = 0; i < AG_N; i++) n += cfgAgOn[i] ? 1 : 0;
+  return n;
+}
+inline int agFirstEnabled() {
+  for (int i = 0; i < AG_N; i++)
+    if (cfgAgOn[i]) return i;
+  return 0;
+}
+inline int agList(int out[AG_N]) {  // 启用的 Agent，按固定顺序；返回个数
+  int n = 0;
+  for (int i = 0; i < AG_N; i++)
+    if (cfgAgOn[i]) out[n++] = i;
+  return n;
+}
+inline int agEnabledAt(int k) {  // 第 k 个启用的 Agent（越界时回第一个）
+  for (int i = 0; i < AG_N; i++)
+    if (cfgAgOn[i] && k-- == 0) return i;
+  return agFirstEnabled();
+}
+inline int agPos(int a) {  // a 在启用列表里的位置（Buddy 页左右滑动用）
+  int p = 0;
+  for (int i = 0; i < a && i < AG_N; i++)
+    if (cfgAgOn[i]) p++;
+  return p;
+}
 
 // ---------- 你在电脑前做什么（hw_act.ino）----------
 enum React { R_NONE, R_STARTLE, R_DANCE, R_TYPE, R_SHH, R_WAVE, R_SLEEP };  // Clawd 对你的反应
@@ -68,6 +106,11 @@ bool cxAcctAuto = true;  // 自动选（5 小时剩余最多的）
 int cxAcctN = 0;         // 一共几个 Codex 账号
 int backCx = 0;     // 离开期间 Codex 完成的任务数
 int buddyAgent = 0;  // Buddy 页显示谁：0 Claude / 1 Codex / 2 DeepSeek
+
+inline void agNormalize() {  // 至少留一个；当前 Buddy 页被关掉时换到第一个还开着的
+  if (!agEnabledN()) cfgAgOn[0] = true;
+  if (!agOn(buddyAgent)) buddyAgent = agFirstEnabled();
+}
 
 // ---------- DeepSeek Harness（bridge 发 {"t":"ds"} / {"t":"dsusage"}，状态字段同 Claude 的 state）----------
 int dsMode = 0;  // Mode 枚举值（M_OFFLINE = 0）
