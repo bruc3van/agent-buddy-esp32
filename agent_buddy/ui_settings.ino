@@ -546,23 +546,23 @@ void drawSidebar() {
   gfx->fillRect(0, 0, SET_SB, 272, P_PANEL);
   gfx->fillRect(SET_SB, 0, 2, 272, P_EDGE);
   pxHomeBtn(6, 6);
-  setHit(0, 0, 50, 44, H_HOME);
+  setHit(0, 0, 50, 41, H_HOME);
   pxU("设置", 46, 26, P_TEXT);
   for (int k = 0; k < SEC_N; k++) {
-    int i = SEC_ORDER[k], y = 48 + k * 34;
+    int i = SEC_ORDER[k], y = 42 + k * 30;
     bool on = i == setSec;
-    if (on) pxPanel(6, y, SET_SB - 12, 32, P_ACCENT, P_ACCENT, false);
-    drawSecIcon(i, 14, y + 8, on ? P_BG : P_DIM, on ? P_ACCENT : P_PANEL);
-    pxText(SEC_NAME[i], 40, y + 21, on ? P_BG : P_TEXT, 1);
-    setHit(0, y - 1, SET_SB, 34, H_SEC0 + i);
+    if (on) pxPanel(6, y, SET_SB - 12, 28, P_ACCENT, P_ACCENT, false);
+    drawSecIcon(i, 14, y + 6, on ? P_BG : P_DIM, on ? P_ACCENT : P_PANEL);
+    pxText(SEC_NAME[i], 40, y + 19, on ? P_BG : P_TEXT, 1);
+    setHit(0, y - 1, SET_SB, 30, H_SEC0 + i);
   }
   // 关机：放在分区栏最下面，和分区隔开一条点线；点了先弹确认框
-  for (int x = 10; x < SET_SB - 10; x += 4) gfx->fillRect(x, 224, 2, 2, P_GRID);
-  int py = 232;
-  if (offAsk) pxPanel(6, py, SET_SB - 12, 32, P_RED, P_RED, false);
-  drawPowerGlyph(14, py + 8, offAsk ? P_BG : P_RED);
-  pxText("关机", 40, py + 21, offAsk ? P_BG : P_RED, 1);
-  setHit(0, py - 4, SET_SB, 40, H_POWEROFF);
+  for (int x = 10; x < SET_SB - 10; x += 4) gfx->fillRect(x, 227, 2, 2, P_GRID);
+  int py = 236;
+  if (offAsk) pxPanel(6, py, SET_SB - 12, 28, P_RED, P_RED, false);
+  drawPowerGlyph(14, py + 6, offAsk ? P_BG : P_RED);
+  pxText("关机", 40, py + 19, offAsk ? P_BG : P_RED, 1);
+  setHit(0, py - 4, SET_SB, 36, H_POWEROFF);
 }
 
 // 电源图标：8×8 格、每格 2px（同分区图标）
