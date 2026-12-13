@@ -1,7 +1,7 @@
 import json
-from pathlib import Path
 import sys
 import urllib.request
+from pathlib import Path
 
 BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"
 TOOLS = {"run_command": "Bash", "read_file": "Read", "write_file": "Write", "edit_file": "Edit",

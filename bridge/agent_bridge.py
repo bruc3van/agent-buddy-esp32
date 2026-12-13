@@ -741,12 +741,12 @@ def read_agy_quota():
     cli = shutil.which(exe) or shutil.which(os.path.expanduser("~/.local/bin/" + exe))
     if not cli:
         return {}
-    opts = dict(stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
-                env=dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true"))
-    version = subprocess.run([cli, "--version"], **opts).stdout.strip()
+    opts = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 30,
+            "env": dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")}
+    version = subprocess.run([cli, "--version"], check=True, **opts).stdout.strip()
     if not re.fullmatch(rb"\d+\.\d+\.\d+", version) or tuple(map(int, version.split(b"."))) < (1, 5, 22):
         return {}
-    response = subprocess.run([cli, "usage", "--json"], **opts)
+    response = subprocess.run([cli, "usage", "--json"], check=True, **opts)
     return agy_usage(json.loads(response.stdout)["command"]["data"]["groups"])
 
 
@@ -1364,9 +1364,8 @@ def pump(link):
                     last_ds, last_ds_at = ds, now
             if ok and agent_enabled("antigravity"):
                 ag = aggregate("antigravity")
-                if ag != last_ag or now - last_ag_at > 5:
-                    if link.send({"t": "agy", **ag}):
-                        last_ag, last_ag_at = ag, now
+                if (ag != last_ag or now - last_ag_at > 5) and link.send({"t": "agy", **ag}):
+                    last_ag, last_ag_at = ag, now
             with lock:
                 u = dict(usage)
                 cxu = {k: v for k, v in codex_usage.items() if k != "_at"}

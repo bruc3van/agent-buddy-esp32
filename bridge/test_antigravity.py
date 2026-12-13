@@ -1,12 +1,12 @@
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from pathlib import Path
 
 import agent_bridge as bridge
 
@@ -64,7 +64,7 @@ class AntigravityIntegration(unittest.TestCase):
             try:
                 def send(name, sid, **fields):
                     path = self.brain / sid / ".system_generated/logs/transcript_full.jsonl"
-                    data = dict(conversationId=sid, cwd="/work/sample", modelName="gemini-test", transcriptPath=str(path))
+                    data = {"conversationId": sid, "cwd": "/work/sample", "modelName": "gemini-test", "transcriptPath": str(path)}
                     data.update(fields)
                     proc = subprocess.run([sys.executable, "-c", "import agy_hook,sys;agy_hook.main(*sys.argv[1:])",
                                            name, url + "/antigravity"], input=json.dumps(data), text=True, cwd=HERE,
