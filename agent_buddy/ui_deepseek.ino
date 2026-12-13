@@ -1,19 +1,52 @@
-// DeepSeek 小鲸鱼：绘制、各状态的姿势与表情、Buddy 页的 DeepSeek 视图；以及三个 Agent 共用的取值小工具
+// DeepSeek 小鲸鱼：绘制、各状态的姿势与表情、Buddy 页的 DeepSeek 视图；以及各个 Agent 共用的取值小工具
 // 贴图见 deepseek_pet.h；眼睛、胸鳍、尾鳍、喷水由程序画
 
-// ---------- 三个 Agent 共用：a = 0 Claude / 1 Codex / 2 DeepSeek ----------
-int agMode(int a) { return a == 2 ? dsMode : (a ? cxMode : (int)mode); }
-String agLabel(int a) { return a == 2 ? (dsMode == M_THINKING ? String(DS_THINKING) : dsLabel) : (a ? cxLabel : label); }
-String agDetail(int a) { return a == 2 ? dsDetail : (a ? cxDetail : statusDetail); }
-int agSessions(int a) { return a == 2 ? dsSessions : (a ? cxSessions : sessions); }
-uint32_t agTurnStart(int a) { return a == 2 ? dsTurnStart : (a ? cxTurnStart : turnStart); }
-uint32_t agPokeUntil(int a) { return a == 2 ? dsPokeUntil : (a ? cxPokeUntil : pokeUntil); }
-// DeepSeek 的界面色用鱼缸水色（青蓝），和 Codex 的蓝拉开；小鲸鱼本身还是 DeepSeek 蓝
-uint16_t agColor(int a) { return a == 2 ? C_DS_WATER : (a ? C_CODEX : C_CLAUDE); }
-uint16_t agHi(int a) { return a == 2 ? C_DS_UI_HI : (a ? C_CODEX_HI : C_CLAUDE); }  // 等你确认时闪的颜色
-const char *agName(int a) { return a == 2 ? "DeepSeek" : (a ? "Codex" : "Claude"); }
-const char *agTitle(int a) { return a == 2 ? "DeepSeek" : (a ? "Codex" : "Claude Code"); }
-Icon8 agIcon8(int a) { return a == 2 ? IC_DS8 : (a ? IC_CODEX8 : IC_CLAWD8); }
+// ---------- 各个 Agent 共用：a = 0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity ----------
+int agMode(int a) {
+  const int modes[AG_N] = {mode, cxMode, dsMode, agyMode};
+  return modes[a];
+}
+String agLabel(int a) {
+  if (a == 2 && dsMode == M_THINKING) return DS_THINKING;
+  static const String *const labels[AG_N] = {&label, &cxLabel, &dsLabel, &agyLabel};
+  return *labels[a];
+}
+String agDetail(int a) {
+  static const String *const details[AG_N] = {&statusDetail, &cxDetail, &dsDetail, &agyDetail};
+  return *details[a];
+}
+int agSessions(int a) {
+  const int counts[AG_N] = {sessions, cxSessions, dsSessions, agySessions};
+  return counts[a];
+}
+uint32_t agTurnStart(int a) {
+  const uint32_t starts[AG_N] = {turnStart, cxTurnStart, dsTurnStart, agyTurnStart};
+  return starts[a];
+}
+uint32_t agPokeUntil(int a) {
+  const uint32_t until[AG_N] = {pokeUntil, cxPokeUntil, dsPokeUntil, agyPokeUntil};
+  return until[a];
+}
+uint16_t agColor(int a) {
+  static const uint16_t colors[AG_N] = {C_CLAUDE, C_CODEX, C_DS_WATER, P_GREEN};
+  return colors[a];
+}
+uint16_t agHi(int a) {
+  static const uint16_t highlights[AG_N] = {C_CLAUDE, C_CODEX_HI, C_DS_UI_HI, 0x9FF6};
+  return highlights[a];
+}
+const char *agName(int a) {
+  static const char *const names[AG_N] = {"Claude", "Codex", "DeepSeek", "AGY"};
+  return names[a];
+}
+const char *agTitle(int a) {
+  static const char *const titles[AG_N] = {"Claude Code", "Codex", "DeepSeek", "Antigravity"};
+  return titles[a];
+}
+Icon8 agIcon8(int a) {
+  static const Icon8 icons[AG_N] = {IC_CLAWD8, IC_CODEX8, IC_DS8, IC_AGY8};
+  return icons[a];
+}
 
 // 今天完成了几个任务（跨天了还没收到新的完成就是 0）
 int doneTodayOf(int a) {

@@ -9,7 +9,7 @@ volatile uint32_t micStartleAt = 0, micLastSoundMs = 0, micLastOnsetMs = 0, micO
 volatile uint32_t micOnsets[8] = {0};  // 最近 8 个节拍点的时间
 
 // ---------- 设置（ui_settings.ino，存 NVS；声音相关的会经串口 "CFG {...}" 同步给 bridge）----------
-#define FW_VERSION "v4.5"
+#define FW_VERSION "v4.6.2"
 bool cfgSfx = true;       // 提示音
 bool cfgVoice = false;    // 语音播报（默认关：只响提示音 + 屏幕文字）
 bool spkMute = false;     // 静音（音量保留）
@@ -34,8 +34,9 @@ bool cfgGreet = true;      // 离开回来时打招呼
 bool cfgClock = true;      // 离开电脑时首页显示待机时钟
 bool cfgShowAcct = false;  // 显示完整账号（邮箱）；默认打码，拍照 / 录屏不露邮箱
 
-// ---------- Agent 开关（设置 → 伙伴，存 NVS；bit0 Claude / bit1 Codex / bit2 DeepSeek）----------
-const int AG_N = 3;
+// ---------- Agent 开关（设置 → 伙伴，存 NVS；bit0 Claude / bit1 Codex / bit2 DeepSeek / bit3 Antigravity）----------
+const int AG_N = 4;
+const int AG_ALL = (1 << AG_N) - 1;
 bool cfgAgOn[AG_N] = {true, true, true};
 inline bool agOn(int a) { return a >= 0 && a < AG_N && cfgAgOn[a]; }
 inline int agMask() {
@@ -105,7 +106,17 @@ String cxAcct = "";      // Codex 额度用的是哪个账号（magpie 打码设
 bool cxAcctAuto = true;  // 自动选（5 小时剩余最多的）
 int cxAcctN = 0;         // 一共几个 Codex 账号
 int backCx = 0;     // 离开期间 Codex 完成的任务数
-int buddyAgent = 0;  // Buddy 页显示谁：0 Claude / 1 Codex / 2 DeepSeek
+int buddyAgent = 0;
+
+int agyMode = 0, agySessions = 0, backAgy = 0;
+uint32_t agyTurnStart = 0, agyPokeUntil = 0;
+String agyLabel = "未连接", agyDetail, agyTool, agyModel, agyIn, agyOut, agyCache;
+struct AgyQuota {
+  float h5 = -1, d7 = -1;
+  uint32_t h5r = 0, d7r = 0;
+} agyQuota[2];
+int agyGroup = 0;
+bool agyInfo = false;
 
 inline void agNormalize() {  // 至少留一个；当前 Buddy 页被关掉时换到第一个还开着的
   if (!agEnabledN()) cfgAgOn[0] = true;
@@ -183,14 +194,14 @@ long calibSumX = 0, calibSumY = 0;
 int calibN = 0;
 String calibMsg = "";
 bool cfgNightDim = true;   // 夜里（23:00～7:00）自动调暗（存 NVS）
-struct DoneSrc { uint32_t bi, use; long seq[3]; };  // 完成次数的一个来源（bridge 进程），见 ui_toast.ino
-int doneToday[3] = {0, 0, 0}; // 今天完成的任务数：Claude / Codex / DeepSeek（待机时钟显示）
+struct DoneSrc { uint32_t bi, use; long seq[AG_N]; };  // 完成次数的一个来源（bridge 进程），见 ui_toast.ino
+int doneToday[AG_N] = {}; // 今天完成的任务数：按伙伴统计
 int doneDay = -1;          // 计数对应的日期（本地日序号）
 // 三个 Agent 的补充信息（bridge 的 state / cx / ds 消息里带）：在哪个项目、最近一次完成
-String agProj[3];                        // 当前会话的项目名（工作目录最后一级）
-String agLastProj[3];                    // 最近一次完成的是哪个项目
-uint32_t agLastAt[3] = {0, 0, 0};        // 最近一次完成的时刻（epoch 秒），0 = 还没有
-uint32_t agLastDur[3] = {0, 0, 0};       // 那一轮用了几秒
+String agProj[AG_N];                        // 当前会话的项目名（工作目录最后一级）
+String agLastProj[AG_N];                    // 最近一次完成的是哪个项目
+uint32_t agLastAt[AG_N] = {};        // 最近一次完成的时刻（epoch 秒），0 = 还没有
+uint32_t agLastDur[AG_N] = {};       // 那一轮用了几秒
 String claudeModel = "";                 // Claude Code 当前模型（statusline 给的，如 "Opus 4.5"）
 
 // 麦克风频段（hw_mic.ino）：每块 16ms 算 6 个频点的能量（dB），用来区分人声和其他声音

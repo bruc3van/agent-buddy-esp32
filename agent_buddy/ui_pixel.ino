@@ -461,7 +461,6 @@ String resetWhen(uint32_t at) {
   return String(mo) + "月" + String(d) + "日 " + hm;
 }
 
-void quotaCard(int y, const char *name, float used, uint32_t resetAt, const String &foot = "");
 void quotaCard(int y, const char *name, float used, uint32_t resetAt, const String &foot) {
   const int x = 252, w = 222;
   pxPanel(x, y, w, 68, P_PANEL, P_EDGE, true);
@@ -520,7 +519,7 @@ void drawAgentPanel(int a, uint32_t now) {
     big = "未连接";
     small = "在电脑上启动桥接";
   } else {
-    const char *think = a == 2 ? DS_THINKING : (a ? CX_THINK[(now / 3000) % 4] : THINK_VERBS[(now / 3000) % 6]);
+    const char *think = a == 3 ? "思考中" : a == 2 ? DS_THINKING : (a ? CX_THINK[(now / 3000) % 4] : THINK_VERBS[(now / 3000) % 6]);
     big = poke ? String(a == 2 ? "噗～" : (a ? "嗨！" : "嘿！")) : (m == M_THINKING ? String(think) : agLabel(a));
     uint32_t ts = agTurnStart(a);
     String det = agDetail(a);
@@ -531,7 +530,8 @@ void drawAgentPanel(int a, uint32_t now) {
         small = det;
         if (ts) tm = fmtClock((millis() - ts) / 1000);
       } else if (ts) {
-        small = "已用时 " + fmtDuration((millis() - ts) / 1000);
+        uint32_t seconds = (millis() - ts) / 1000;
+        small = "已用时 " + (seconds ? fmtDuration(seconds) : String("0 秒"));
       }
       if (agProj[a].length() && agSessions(a) > 1) small = agProj[a] + " · " + small;  // 同时开着几个会话：标出是哪个项目
     } else if (m == M_WAITING) {
@@ -562,7 +562,7 @@ void drawAgentPanel(int a, uint32_t now) {
     sw = tw - w2 - 8;
   }
   pxMarquee(small, tx, y + 46, P_DIM, 1, sw);
-  if (a == 2) return;  // DeepSeek 的两张卡由 drawDeepSeekPanel 画
+  if (a >= 2) return;
   // 额度卡
   String suf = cxAcctN > 1 ? (cxAcctAuto ? String(" · 自动") : String(" · 手选")) : String("");
   String acct = a && cxAcct.length() ? maskAcct(cxAcct) + suf : String("");

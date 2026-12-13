@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent Buddy bridge：把 Claude Code / Codex / DeepSeek Harness 的 hooks、statusline 数据转发到 ESP32-S3 屏幕。
+"""Agent Buddy bridge：把 Claude Code / Codex / DeepSeek Harness / Antigravity 的 hooks、statusline 数据转发到 ESP32-S3 屏幕。
 
 - HTTP 127.0.0.1:47823
     POST /hook    —— hook 事件 JSON（hook.sh 转发）
@@ -87,13 +87,17 @@ lock = threading.Lock()
 sessions = {}  # session_id -> dict(state, label, detail, tool, ts)
 usage = {}     # h5, h5r, d7, d7r, model
 magpie_usage_at = 0  # 最近一次从 magpie 拿到 Claude 额度的时间；5 分钟内以它为准，忽略 statusline
-last_event_ts = {"claude": time.time(), "codex": time.time(), "deepseek": time.time()}  # 每个 Agent 最近一次事件
-AGENT_NAME = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek"}
-AGENT_ORDER = ("claude", "codex", "deepseek")
-agent_mask = 0b111  # 板子 设置 → 伙伴 里启用了哪些 Agent（CFG 同步）；bit0/1/2 = Claude/Codex/DeepSeek
-agent_mask_seq = 0  # 每次变更加一：pump 据此立刻全量重发，开关马上生效
-SFX_PREFIX = {"codex": "c", "deepseek": "d"}  # 板子上每个 Agent 一套音色：音效名前加这个前缀
-done_n = {"claude": 0, "codex": 0, "deepseek": 0}  # bridge 启动以来每个 Agent 收到几次 Stop；板子按增量记「今天完成」，汇总状态会把并发完成合并掉
+AGENT_NAME = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek", "antigravity": "Antigravity"}
+AGENT_ORDER = tuple(AGENT_NAME)
+ALL_AGENTS = (1 << len(AGENT_ORDER)) - 1
+agent_mask = ALL_AGENTS
+agent_mask_seq = 0
+SFX_PREFIX = {"codex": "c", "deepseek": "d", "antigravity": "a"}
+last_event_ts = dict.fromkeys(AGENT_ORDER, time.time())
+done_n = dict.fromkeys(AGENT_ORDER, 0)
+agy_lock = threading.Lock()
+agy_quota = {}
+agy_quota_at = 0
 last_done = {}  # 每个 Agent 最近一次完成：(时刻, 这一轮用了几秒, 项目名)
 
 
@@ -112,7 +116,7 @@ def agent_states():
 def set_agent_mask(mask):
     """应用板子上的 Agent 开关：关掉的人不再收 hooks / 发状态；旧会话一起清掉，重新打开时不会冒出几小时前的状态。"""
     global agent_mask, agent_mask_seq
-    mask &= 0b111
+    mask &= ALL_AGENTS
     if not mask or mask == agent_mask:
         return False
     was_ds = agent_enabled("deepseek")
@@ -248,6 +252,10 @@ def tool_label(tool, tin):
         return "联网搜索", tin.get("query", "")
     if tool in ("Agent", "Task"):
         return "派出分身", tin.get("description", "")
+    if tool in ("update_steps", "update_focus", "enter_plan_mode", "exit_plan_mode"):
+        return "整理计划", ""
+    if tool == "manage_task":
+        return "管理任务", ""
     if tool == "TodoWrite":
         return "整理计划", ""
     if tool == "AskUserQuestion":
@@ -459,22 +467,21 @@ def act_loop(link):
             now = time.time()
             with alock:
                 done = list(done_times)
-            n_done = sum(1 for t, a in done if t > now - away_max and agent_enabled(a))
-            n_cx = sum(1 for t, a in done if t > now - away_max and a == "codex" and agent_enabled(a))
-            n_ds = sum(1 for t, a in done if t > now - away_max and a == "deepseek" and agent_enabled(a))
-            n_cl = n_done - n_cx - n_ds
+            counts = dict.fromkeys(AGENT_ORDER, 0)
+            for t, a in done:
+                if t > now - away_max and agent_enabled(a):
+                    counts[a] += 1
+            n_done = sum(counts.values())
             with lock:  # 与屏幕一致：按时间衰减后的状态算
                 n_wait = sum(1 for x in sessions.values() if effective(x, now) == "waiting")
-            link.send({"t": "back", "a": int(away_max), "d": n_cl, "c": n_cx, "s": n_ds, "w": n_wait})
+            link.send({"t": "back", "a": int(away_max), "d": counts["claude"], "c": counts["codex"],
+                       "s": counts["deepseek"], "g": counts["antigravity"], "w": n_wait})
             log(f"欢迎回来：离开 {int(away_max)} 秒，完成 {n_done}，等确认 {n_wait}")
             if audio_cfg["greet"]:
                 msg = f"欢迎回来，你离开了{away_words(away_max)}"
-                if n_cl:
-                    msg += f"，Claude 完成了{n_cl}个任务"
-                if n_cx:
-                    msg += f"，Codex 完成了{n_cx}个任务"
-                if n_ds:
-                    msg += f"，DeepSeek 完成了{n_ds}个任务"
+                for a, n in counts.items():
+                    if n:
+                        msg += f"，{AGENT_NAME[a]} 完成了{n}个任务"
                 if n_wait:
                     msg += f"，有{n_wait}个在等你确认"
                 say(msg)
@@ -491,11 +498,38 @@ DSH_STEP = {"Read": "正在读取文件", "read_image": "正在读取图片", "W
             "WebSearch": "正在搜索网页", "WebFetch": "正在访问网页", "Agent": "正在协调子智能体", "TodoWrite": "正在更新计划"}
 
 
+def codex_auto_review(ev):
+    # PermissionRequest 在 Codex 选择审批人之前触发，同一会话的不同轮次可以切换审批模式。
+    path = ev.get("transcript_path")
+    turn = ev.get("turn_id")
+    if not path or not turn or not path.endswith(f"-{ev.get('session_id')}.jsonl"):
+        return False
+    try:
+        with open(path, "rb") as transcript:
+            for line in transcript:
+                if b'"turn_context"' not in line:
+                    continue
+                entry = json.loads(line)
+                if entry.get("type") != "turn_context":
+                    continue
+                context = entry["payload"]
+                if context.get("turn_id") == turn:
+                    return context.get("approvals_reviewer") in ("auto_review", "guardian_subagent")
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def handle_hook(ev, agent="claude"):
     if not agent_enabled(agent):
         return  # 板子的 设置 → 伙伴 里关掉了：事件、提醒和计数都不进bridge
     name = ev.get("hook_event_name", "")
     sid = ev.get("session_id") or "default"
+    if agent == "codex" and name == "PermissionRequest" and codex_auto_review(ev):
+        log("PermissionRequest  co", sid[:8], "自动审批")
+        return
+    if agent == "antigravity":
+        sid = "agy:" + sid
     now = time.time()
     tool = ev.get("tool_name", "") or ""
     if agent == "deepseek":
@@ -514,6 +548,14 @@ def handle_hook(ev, agent="claude"):
     t0 = (prev or {}).get("t0", 0)  # 这一轮从什么时候开始（用户发出提问）
     # 还没回答的提问 (问题, 时刻)：异步提问之后会话还会继续发事件，不能让后面的「干活中」把「等你回复」盖掉
     ask = (prev or {}).get("ask")
+
+    if agent == "antigravity":
+        if name == "PreInvocation":
+            name = "PostToolUse" if busy else "UserPromptSubmit"
+        if name == "Stop" and prev and prev["state"] == "done":
+            return
+        if name in ("Stop", "StopFailure"):
+            ask = None
 
     if name == "SessionStart":
         if ev.get("source") == "compact" and busy:
@@ -542,6 +584,8 @@ def handle_hook(ev, agent="claude"):
             ask = None
         rec = ("thinking", "思考中", "", "") if busy else ("idle", "待命中", "", "")
     elif name == "PostToolUseFailure":
+        if tool == "request_user_input":
+            ask = None
         rec = ("thinking", "思考中", f"{tool} 失败，想想办法", "")
     elif name == "PermissionRequest":
         label, detail = tool_label(tool, ev.get("tool_input"))
@@ -557,6 +601,9 @@ def handle_hook(ev, agent="claude"):
         elif ntype == "idle_prompt":
             rec = ("idle", "待命中", msg, "")
             busy = False
+    elif name == "Background":
+        ask = None
+        rec = ("working", "后台运行", "", "")
     elif name == "Stop":
         rec = ("done", "已完成" if agent == "deepseek" else "完成啦", "", "")
         busy = False
@@ -574,7 +621,8 @@ def handle_hook(ev, agent="claude"):
         return
 
     try:
-        announce(name, sid, ev, agent)
+        question = agent == "antigravity" and name == "PreToolUse" and tool == "request_user_input"
+        announce("PermissionRequest" if question else name, sid, ev, agent)
     except Exception as e:  # noqa: BLE001
         log("announce failed:", repr(e)[:120])
     if rec is None:
@@ -587,6 +635,9 @@ def handle_hook(ev, agent="claude"):
     with lock:
         sessions[sid] = {"state": state, "label": label, "detail": detail, "tool": tool, "ts": now, "agent": agent, "busy": busy,
                          "proj": fit(proj, 24), "t0": t0 if busy else 0, "ask": ask}
+        if agent == "antigravity":
+            sessions[sid]["model"] = truncate(ev.get("model") or (prev or {}).get("model"), 48)
+            sessions[sid]["tokens"] = ev.get("tokens", (prev or {}).get("tokens", {}))
         last_event_ts[agent] = now
         if state == "done":
             done_n[agent] = done_n.get(agent, 0) + 1
@@ -644,6 +695,15 @@ def aggregate(agent="claude"):
         ld = last_done.get(agent)
         extra = {"dn": dn, "proj": best.get("proj", "") if best else "",
                  "ld": ld[0] if ld else 0, "ldd": ld[1] if ld else 0, "ldp": ld[2] if ld else ""}
+        if agent == "antigravity":
+            if now - agy_quota_at < 600:
+                extra["quota"] = agy_quota
+            extra["model"] = (best or {}).get("model", "")
+            extra["started"] = int((best or {}).get("t0") or 0)
+            tokens = (best or {}).get("tokens")
+            if tokens:
+                extra.update(tin=short_num(tokens.get("input_tokens")), tout=short_num(tokens.get("output_tokens")),
+                             cache=short_num(tokens.get("cache_read_tokens")))
     for sid in gone:
         forget(sid)
 
@@ -659,6 +719,51 @@ def aggregate(agent="claude"):
         return {"state": "waiting", "label": "等你回复", "detail": q or "有问题要问你", "tool": "", "sessions": active, **extra}
     return {"state": best_state, "label": best["label"], "detail": best["detail"], "tool": best["tool"], "sessions": active,
             **extra}
+
+
+def agy_usage(groups):
+    quota = {}
+    for group in groups:
+        for bucket in group["buckets"]:
+            key, _, window = bucket["id"].partition("-")
+            field = {"weekly": "d7", "5h": "h5"}.get(window)
+            if key not in ("gemini", "3p") or not field or "remaining_fraction" not in bucket:
+                continue
+            values = quota.setdefault(key, {})
+            values[field] = round(100 * (1 - bucket["remaining_fraction"]), 6)
+            if bucket.get("reset_time"):
+                values[field + "r"] = int(local(bucket["reset_time"]).timestamp())
+    return quota
+
+
+def read_agy_quota():
+    exe = "agy.exe" if os.name == "nt" else "agy"
+    cli = shutil.which(exe) or shutil.which(os.path.expanduser("~/.local/bin/" + exe))
+    if not cli:
+        return {}
+    opts = dict(stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
+                env=dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true"))
+    version = subprocess.run([cli, "--version"], **opts).stdout.strip()
+    if not re.fullmatch(rb"\d+\.\d+\.\d+", version) or tuple(map(int, version.split(b"."))) < (1, 5, 22):
+        return {}
+    response = subprocess.run([cli, "usage", "--json"], **opts)
+    return agy_usage(json.loads(response.stdout)["command"]["data"]["groups"])
+
+
+def agy_quota_loop(link):
+    global agy_quota, agy_quota_at
+    while True:
+        if not agent_enabled("antigravity") or link.kind() not in ("usb", "wifi"):
+            time.sleep(2)
+            continue
+        if os.path.isdir(os.path.expanduser("~/.gemini/antigravity")):
+            try:
+                quota = read_agy_quota()
+                with lock:
+                    agy_quota, agy_quota_at = quota, time.time()
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+                log("Antigravity 额度查询失败", type(e).__name__)
+        time.sleep(300)
 
 
 def handle_usage(data):
@@ -1215,6 +1320,7 @@ def pump(link):
     last_state, last_usage_sent, last_ping, last_usage = None, 0, 0, None
     last_cx, last_cx_at, last_cxu = None, 0, None
     last_ds, last_ds_at, last_dsu = None, 0, None
+    last_ag, last_ag_at = None, 0
     was_connected, last_full, last_hello = False, time.time(), 0
     last_mask_seq = -1
     while True:
@@ -1223,6 +1329,7 @@ def pump(link):
             last_state, last_usage_sent, last_usage = None, 0, None
             last_cx, last_cxu = None, None
             last_ds, last_dsu = None, None
+            last_ag = None
             magpie_resend.set()
             last_hello = 0
         if connected == "usb" and time.time() - last_hello > HELLO_EVERY:
@@ -1237,6 +1344,7 @@ def pump(link):
                 last_state, last_usage_sent, last_usage = None, 0, None
                 last_cx, last_cxu = None, None
                 last_ds, last_dsu = None, None
+                last_ag = None
                 last_mask_seq = agent_mask_seq
             if now - last_full > FULL_RESEND:
                 last_state, last_cxu, last_dsu, last_full = None, None, None, now
@@ -1254,6 +1362,11 @@ def pump(link):
             if ds is not None and ok and (ds != last_ds or now - last_ds_at > 5):  # DeepSeek：同样的字段，消息类型 ds（旧固件不认识，直接忽略）
                 if link.send({"t": "ds", **ds}):
                     last_ds, last_ds_at = ds, now
+            if ok and agent_enabled("antigravity"):
+                ag = aggregate("antigravity")
+                if ag != last_ag or now - last_ag_at > 5:
+                    if link.send({"t": "agy", **ag}):
+                        last_ag, last_ag_at = ag, now
             with lock:
                 u = dict(usage)
                 cxu = {k: v for k, v in codex_usage.items() if k != "_at"}
@@ -2168,9 +2281,16 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _post(self, path, q):
-        if path == "/hook":  # ?agent=codex / ?agent=deepseek 表示 Codex / DeepSeek Harness 的事件
+        if path == "/antigravity":
+            data = self._body()
+            with agy_lock:
+                handle_hook(data, "antigravity")
+            self._reply(200, "ok")
+        elif path == "/hook":
             agent = q.get("agent", ["claude"])[0]
-            handle_hook(self._body(), agent if agent in AGENT_NAME else "claude")
+            if agent not in AGENT_NAME or agent == "antigravity":
+                raise ValueError("未知 hook 来源，请为 Antigravity 使用 /antigravity")
+            handle_hook(self._body(), agent)
             self._reply(200, "ok")
         elif path == "/usage":
             self._reply(200, handle_usage(self._body()))
@@ -2197,7 +2317,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/agents":  # Agent 开关：/agents?claude=0&codex=1&deepseek=1，或 mask=6（转给板子保存）
             mask = agent_mask
             if q.get("mask", [""])[0].isdigit():
-                mask = int(q["mask"][0]) & 0b111
+                mask = int(q["mask"][0]) & ALL_AGENTS
             for i, name in enumerate(AGENT_ORDER):
                 if q.get(name, [""])[0] in ("0", "1"):
                     mask = (mask | (1 << i)) if q[name][0] == "1" else (mask & ~(1 << i))
@@ -2219,7 +2339,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/back":  # 测试：模拟离开 25 分钟后回来
             a = first_enabled_agent()
             link.send({"t": "back", "a": 1500, "d": 3 if a == "claude" else 0, "c": 3 if a == "codex" else 0,
-                       "s": 3 if a == "deepseek" else 0, "w": 1})
+                       "s": 3 if a == "deepseek" else 0, "g": 3 if a == "antigravity" else 0, "w": 1})
             say(f"欢迎回来，你离开了25分钟，{AGENT_NAME[a]} 完成了3个任务，有1个在等你确认")
             self._reply(200, "ok")
         elif path == "/say":  # 测试：/say?text=你好
@@ -2234,7 +2354,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/status":
             with lock:
                 u = dict(usage)
-            self._reply(200, json.dumps({"display": aggregate(), "usage": u, "serial": bool(link.ser), "link": link.kind(),
+            self._reply(200, json.dumps({"display": aggregate(), "usage": u, "antigravity": aggregate("antigravity"),
+                                    "serial": bool(link.ser), "link": link.kind(),
                                     "wifi": link.net.peer}, ensure_ascii=False, indent=2),
                         "application/json; charset=utf-8")
         elif path == "/record":
@@ -2308,6 +2429,7 @@ if __name__ == "__main__":
     forever(link.net.serve)
     forever(magpie_loop, link)
     forever(deepseek_loop)
+    forever(agy_quota_loop, link)
     server = serve()
     log(f"Agent Buddy bridge listening on 127.0.0.1:{PORT}")
     server.serve_forever()

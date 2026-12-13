@@ -1,4 +1,4 @@
-// Agent Buddy：在 JC4827W543 上显示 Claude Code / Codex / DeepSeek Harness 的工作状态（Clawd、Codex、小鲸鱼动画）和额度
+// Agent Buddy：在 JC4827W543 上显示 Claude Code / Codex / DeepSeek Harness / Antigravity 的工作状态和额度
 // 数据来源：电脑（macOS / Windows）上的 bridge 守护进程通过 USB 串口发送 JSON 行
 //   {"t":"state","state":"working","label":"运行命令","detail":"npm test","tool":"Bash","sessions":1,"now":1760000000}
 //   {"t":"usage","h5":23.5,"h5r":1760003600,"d7":41.2,"d7r":1760400000,"now":1760000000}
@@ -81,6 +81,7 @@ float h5Used = -1, d7Used = -1;  // -1 表示还没有数据
 uint32_t h5Reset = 0, d7Reset = 0;
 const int BS_X = 44, BS_W = 110;     // Buddy 页标题栏的 Claude Code / Codex / DeepSeek 标签：起点、每个宽度（ui_codex.ino 画）
 const int QC_Y1 = 110, QC_Y2 = 188;  // Buddy 页两张额度卡的 y（标题栏到 42，状态卡 46~100，卡片之间留 10px）
+void quotaCard(int y, const char *name, float used, uint32_t resetAt, const String &foot = "");
 uint32_t hostNow = 0;            // 最近一次收到的电脑时间（epoch 秒）
 uint32_t hostNowAt = 0;          // 收到它时的 millis
 int32_t tzOff = 8 * 3600;        // 电脑的本地时区偏移（秒），由 bridge 随消息下发
@@ -202,6 +203,24 @@ void handleLine(const String &line) {
     dsSessions = doc["sessions"] | 0;
     doneSeqSet(2, doc["dn"] | -1L, doc["bi"] | (uint32_t)0);
     agExtraFrom(2, doc.as<JsonVariantConst>());
+  } else if (!strcmp(t, "agy")) {
+    agyMode = parseMode(doc["state"] | "idle");
+    agyLabel = String(doc["label"] | "");
+    agyDetail = String(doc["detail"] | "");
+    agyTool = String(doc["tool"] | "");
+    agySessions = doc["sessions"] | 0;
+    agyModel = String(doc["model"] | "");
+    agyIn = String(doc["tin"] | "");
+    agyOut = String(doc["tout"] | "");
+    agyCache = String(doc["cache"] | "");
+    for (int i = 0; i < 2; i++) {
+      JsonVariantConst q = doc["quota"][i ? "3p" : "gemini"];
+      agyQuota[i] = {q["h5"] | -1.0f, q["d7"] | -1.0f, q["h5r"] | 0U, q["d7r"] | 0U};
+    }
+    uint32_t started = doc["started"] | 0U;
+    agyTurnStart = started ? millis() - (hostNow - started) * 1000 : 0;
+    doneSeqSet(3, doc["dn"] | -1L, doc["bi"] | (uint32_t)0);
+    agExtraFrom(3, doc.as<JsonVariantConst>());
   } else if (!strcmp(t, "dsusage")) {  // DeepSeek 账户余额（magpie 或 API Key）
     dsBal = String(doc["bal"] | "");
     dsBalOk = (doc["ok"] | 1) == 1;
@@ -246,12 +265,13 @@ void handleLine(const String &line) {
   } else if (!strcmp(t, "net")) {  // 电脑的最新地址（也只认串口）
     if (!lineFromNet) netSetDial(doc);
   } else if (!strcmp(t, "ui")) {  // 切换页面：{"t":"ui","screen":2,"tab":1,"period":0}
-    if (doc["agent"].is<int>()) {  // Buddy 页：0 Claude / 1 Codex / 2 DeepSeek；关掉的 Agent 不能选
-      int a = constrain((int)doc["agent"], 0, 2);
+    if (doc["agent"].is<int>()) {  // Buddy 页：0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity；关掉的 Agent 不能选
+      int a = constrain((int)doc["agent"], 0, AG_N - 1);
       buddyAgent = agOn(a) ? a : agFirstEnabled();
     }
     if (doc["set"].is<int>()) setSec = constrain((int)doc["set"], 0, 6);  // 设置页分区（5 是旧的「电脑」，drawSettings 里换成 1「连接」；6 伙伴）
     if (doc["screen"].is<int>()) setScreen((Screen)constrain((int)doc["screen"], 0, 5));
+    if (doc["agyTap"].is<int>() && screen == SCR_BUDDY && buddyAgent == 3) agyCardTap(doc["agyTap"]);
     if (doc["tab"].is<int>()) magTab = constrain((int)doc["tab"], 0, 3);
     if (doc["period"].is<int>()) muPeriod = constrain((int)doc["period"], 0, 3);
     if (doc["inv"].is<int>() || doc["rot"].is<int>()) {  // 屏幕校准：反色 / 扫描方向
@@ -293,6 +313,7 @@ void handleLine(const String &line) {
     if (baseSfx(n)) a = 0;
     else if (n[0] == 'c' && baseSfx(n + 1)) a = 1;
     else if (n[0] == 'd' && baseSfx(n + 1)) a = 2;
+    else if (n[0] == 'a' && baseSfx(n + 1)) a = 3;
     if (a < 0 || agOn(a)) sfxPlay(n);
   } else if (!strcmp(t, "au")) {  // bridge 发来的语音片段（关了语音播报、静音、有人说话时丢弃）
     if (voiceAllowed()) spkPushB64(doc["d"] | "");
@@ -312,6 +333,7 @@ void handleLine(const String &line) {
     backDone = doc["d"] | 0;
     backCx = doc["c"] | 0;
     backDs = doc["s"] | 0;
+    backAgy = doc["g"] | 0;
     backWait = doc["w"] | 0;
   } else if (magpieHandle(t, doc)) {
     // magpie 面板数据，见 ui_magpie.ino
@@ -767,6 +789,13 @@ void onTap(int x, int y, uint32_t now) {
       Host.println("CXACC");
       cxSwitchAt = now;
     }
+    else if (buddyAgent == 3) {
+      if (x >= 252 && x < 474) agyCardTap(y);
+      if (x < 250 && y > 60 && agyPokeUntil < now) {
+        agyPokeUntil = now + 1400;
+        sfxPlay("apoke");
+      }
+    }
     else if (x >= 252 && y >= QC_Y1) {  // 点额度卡（DeepSeek 是余额卡）：让 magpie 立刻重新读额度，不用等它自己的轮询
       if (!qRefreshing(buddyAgent) && (!qRefAt || now - qRefAt > 3000)) {
         static const char *const QREF_AG[3] = {"claude", "codex", "deepseek"};
@@ -1024,7 +1053,8 @@ void loop() {
   uint32_t now = millis();
 
   // 10 秒没收到任何消息 → 视为 bridge 断开
-  if (lastMsgAt && now - lastMsgAt > 10000 && mode != M_OFFLINE) {
+  if (lastMsgAt && now - lastMsgAt > 10000) {
+    lastMsgAt = 0;
     mode = M_OFFLINE;
     modeSince = now;
     label = "未连接";
@@ -1034,6 +1064,9 @@ void loop() {
     cxLabel = "未连接";
     dsMode = M_OFFLINE;
     dsLabel = "未连接";
+    agyMode = M_OFFLINE;
+    agyLabel = "未连接";
+    for (auto &q : agyQuota) q = {};
   }
 
   pollTouch(now);
@@ -1065,7 +1098,9 @@ void loop() {
     case SCR_HOME: drawHome(now); break;
     case SCR_BUDDY:
       gfx->fillScreen(P_BG);
-      if (buddyAgent == 2) {  // DeepSeek（ui_deepseek.ino）
+      if (buddyAgent == 3) {
+        drawAntigravity(now);
+      } else if (buddyAgent == 2) {  // DeepSeek（ui_deepseek.ino）
         drawDeepSeekScene(now);
         drawDeepSeekPanel(now);
       } else if (buddyAgent == 1) {  // Codex（ui_codex.ino）

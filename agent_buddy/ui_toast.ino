@@ -5,9 +5,9 @@ const char *const IC_CHECK[8] = {"........", ".......1", "......11", ".....11.",
 const char *const IC_CROSS[8] = {"11....11", "111..111", ".111111.", "..1111..", "..1111..", ".111111.", "111..111", "11....11"};
 const char *const IC_HAND[8] = {"..1.1...", ".11.11..", ".11.111.", ".111111.", "1111111.", "1111111.", ".11111..", "..1111.."};
 
-uint32_t toastDoneAt[AG_N] = {0, 0, 0}, toastErrAt[AG_N] = {0, 0, 0};
-int toastLastMode[AG_N] = {-1, -1, -1};
-long doneSeq[AG_N] = {-1, -1, -1};  // bridge 发来的完成次数（"dn"）；-1 = 开机后还没收到，或 bridge 太旧不发
+uint32_t toastDoneAt[AG_N] = {}, toastErrAt[AG_N] = {};
+int toastLastMode[AG_N] = {-1, -1, -1, -1};
+long doneSeq[AG_N] = {-1, -1, -1, -1};  // bridge 发来的完成次数（"dn"）；-1 = 开机后还没收到，或 bridge 太旧不发
 
 void doneAdd(int a, int k) {
   uint32_t e = epochNow();
@@ -57,7 +57,7 @@ void doneSeqSet(int a, long n, uint32_t bi) {
 }
 int16_t toastX = 0, toastW = 0;
 const int TOAST_RADAR = 9;
-int toastTarget = -1;  // 点提示条去哪：0 Claude / 1 Codex / 2 DeepSeek / TOAST_RADAR 雷达
+int toastTarget = -1;  // 点提示条去哪：0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity / TOAST_RADAR 雷达
 
 // 记下完成 / 出错的时刻（显示 4 秒 / 6 秒）
 void toastTick(uint32_t now) {

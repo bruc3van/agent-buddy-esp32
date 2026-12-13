@@ -290,6 +290,8 @@ void drawBuddySwitch() {
     uint16_t c = agColor(i), fg = on ? P_BG : P_DIM;
     int sn = agSessions(i);
     String t = agTitle(i), ns = sn > 1 ? String(sn) : "";
+    if (pxW(t, 1) + 30 + (ns.length() ? 5 + pxChipW(ns) : 0) > tw) t = agName(i);
+    if (pxW(t, 1) + 30 + (ns.length() ? 5 + pxChipW(ns) : 0) > tw && i == 2) t = "DS";
     if (on) pxPanel(x + 2, 6, tw - 4, 28, c, c, false);
     int cw = 16 + 6 + pxW(t, 1) + (ns.length() ? 5 + pxChipW(ns) : 0);  // 图标 16 + 间隔 + 名字 + 会话数
     int lx = x + tw / 2 - cw / 2;

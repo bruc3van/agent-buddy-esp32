@@ -14,7 +14,7 @@ enum {
   H_SLEEP0 = 26,  // 26~29：熄屏时长
   H_BRIGHT = 30, H_NIGHT = 32, H_ACCT = 33, H_DIAG = 34, H_POWEROFF = 35, H_CLOCK = 36, H_MICPAUSE, H_SEATCAL, H_SEATCLR,  // id 都要小于 H_WSCAN
   H_OFFNO = 200, H_OFFYES,  // 关机确认框（命中表最后登记，盖住下面所有控件）
-  H_WSCAN = 40, H_WFORGET, H_AG0 = 42,  // H_AG0..H_AG0+2：Agent 开关（42~44，空出 41 给 Wi-Fi 的「忘记」）
+  H_WSCAN = 40, H_WFORGET, H_AG0 = 42,  // H_AG0..H_AG0+3：Agent 开关（42~45，空出 41 给 Wi-Fi 的「忘记」）
   H_WNET = 50,  // H_WNET + i：第 i 个网络
   H_PCADD = 100, H_PCALLOW, H_PCDENY, H_PCPREF, H_PCDEL, H_PC0 = 110,  // 电脑：H_PC0 + i 是第 i 台
 };
@@ -48,9 +48,7 @@ int setHitAt(int x, int y) {
 // ---------- 读写 ----------
 void settingsLoad() {
   doneDay = prefs.getInt("dnday", -1);  // 今天完成的任务数：存在 NVS 里，重启 / 烧录后不清零
-  doneToday[0] = prefs.getInt("dn0", 0);
-  doneToday[1] = prefs.getInt("dn1", 0);
-  doneToday[2] = prefs.getInt("dn2", 0);
+  for (int i = 0; i < AG_N; i++) doneToday[i] = prefs.getInt(("dn" + String(i)).c_str(), 0);
   cfgSfx = prefs.getBool("sfx", true);
   cfgVoice = prefs.getBool("voice", false);
   spkMute = prefs.getBool("mute", false);
@@ -69,7 +67,7 @@ void settingsLoad() {
   seatCal = prefs.getBool("seatcal", false);
   seatCalX = prefs.getShort("seatx", 0);
   seatCalY = prefs.getShort("seaty", 800);
-  int m = prefs.getUChar("agents", 0x07) & 0x07;
+  int m = prefs.getUChar("agents", 0x07) & AG_ALL;
   for (int i = 0; i < AG_N; i++) cfgAgOn[i] = (m & (1 << i)) != 0;
   agNormalize();
 }
@@ -102,8 +100,8 @@ void settingsFromJson(JsonDocument &doc) {
   if (doc["mute"].is<int>()) { spkMute = (int)doc["mute"] == 1; any = true; }
   if (doc["dsec"].is<int>()) { cfgDoneSec = constrain((int)doc["dsec"], 0, 65535); any = true; }
   if (doc["agents"].is<int>()) {
-    int m = (int)doc["agents"] & 0x07;
-    if (m) {  // 至少留一个；0 当成误输入，不把三个全关掉
+    int m = (int)doc["agents"] & AG_ALL;
+    if (m) {  // 至少留一个；0 当成误输入，保留原设置
       for (int i = 0; i < AG_N; i++) cfgAgOn[i] = (m & (1 << i)) != 0;
       any = true;
     }
@@ -289,11 +287,9 @@ int drawDisplayPane(int y) {
 int drawAgentPane(int y) {
   int y0 = y;
   y = setGroupHead("启用", y);
-  setGroup(y, 3);
+  setGroup(y, AG_N);
   int ry = y + 2;
-  ry = setToggleRow("Claude Code", cfgAgOn[0], ry, H_AG0, true);
-  ry = setToggleRow("Codex", cfgAgOn[1], ry, H_AG0 + 1, false);
-  ry = setToggleRow("DeepSeek", cfgAgOn[2], ry, H_AG0 + 2, false);
+  for (int i = 0; i < AG_N; i++) ry = setToggleRow(agTitle(i), cfgAgOn[i], ry, H_AG0 + i, i == 0);
   y = ry + 10;
   y = setFootnote("关闭后隐藏角色、页面、卡片和通知；至少保留一个", y - 4);
   return y + 8 - y0;

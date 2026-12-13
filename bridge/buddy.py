@@ -9,8 +9,8 @@
   buddy flash [--build] [--erase] [--port P]
                             烧录固件：默认用 firmware/ 里预编译的版本，不需要装 Arduino
   buddy build               用 arduino-cli 编译固件并更新 firmware/（开发用）
-  buddy hooks on|off        只注册 / 移除 Claude Code、Codex 与 DeepSeek Harness 的 hooks
-  buddy agents [claude|codex|deepseek on|off]
+  buddy hooks on|off [--antigravity]  注册或移除 hooks，加 --antigravity 时只修改 Antigravity 桌面版配置
+  buddy agents [claude|codex|deepseek|antigravity on|off]
                             查看或修改屏幕上启用哪些 Agent（保存在板子上）
   buddy record [秒] | snap | gamma [值]
   buddy pair --wifi         没有 USB 时和板子配对（板子上先打开 设置 → 电脑 → 添加电脑，核对 6 位验证码）
@@ -66,6 +66,10 @@ CORE_URL = "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
 LIBS = ["GFX Library for Arduino@1.6.9", "U8g2@2.36.19", "ArduinoJson@7.4.3"]
 
 CLAUDE_SETTINGS = os.path.expanduser(os.path.join("~", ".claude", "settings.json"))
+GEMINI = os.path.expanduser("~/.gemini")
+AGY_HOOKS = os.path.join(GEMINI, "config", "hooks.json")
+AGY_HOME = os.path.join(GEMINI, "antigravity")
+AGY_CMD = os.path.join(BRIDGE, "agy_hook.py")
 CODEX_DIR = os.path.expanduser(os.path.join("~", ".codex"))
 CODEX_CONFIG = os.path.join(CODEX_DIR, "config.toml")
 CLAUDE_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
@@ -611,6 +615,47 @@ def status_cmd():
     if IS_WIN:
         return f"{cmd_path(PY)} {cmd_path(os.path.join(BRIDGE, 'statusline.py'))}"
     return cmd_path(os.path.join(BRIDGE, "statusline.sh"))
+
+
+def agy_config():
+    cmd = f"{cmd_path(PY)} {cmd_path(AGY_CMD)}"
+    group = {"enabled": True}
+    for event in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
+        handlers = [{"type": "command", "command": f"{cmd} {event}", "timeout": 2}]
+        group[event] = [{"matcher": ".*", "hooks": handlers}] if event.endswith("ToolUse") else handlers
+    return group
+
+
+def antigravity_hooks(on):
+    if on and not os.path.isdir(AGY_HOME):
+        return True
+    try:
+        with open(AGY_HOOKS, encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except (ValueError, OSError) as e:
+        bad(f"读取 {AGY_HOOKS} 失败：{e}")
+        return False
+    if not isinstance(cfg, dict):
+        bad(f"{AGY_HOOKS} 顶层需要 JSON 对象")
+        return False
+    key = "agent-buddy"
+    group = agy_config()
+    if key in cfg and "agy_hook.py" not in json.dumps(cfg[key]):
+        bad(f"保留已有的同名 hook 组：{AGY_HOOKS}")
+        return False
+    if (on and cfg.get(key) == group) or (not on and key not in cfg):
+        return True
+    if on:
+        cfg[key] = group
+    else:
+        del cfg[key]
+    backup(AGY_HOOKS, "agy")
+    write_atomic(AGY_HOOKS, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(AGY_HOOKS, 0o600)
+    ok(f"Antigravity 桌面版 hooks 已{'注册' if on else '移除'}")
+    return True
 
 
 def claude_hooks(on):
@@ -1190,6 +1235,22 @@ def status():
             (ok if n == len(CODEX_EVENTS) else bad)(f"Codex hooks：{n}/{len(CODEX_EVENTS)}")
         except (OSError, tomllib.TOMLDecodeError):
             bad("Codex hooks：读不了 ~/.codex/config.toml")
+    if os.path.isdir(AGY_HOME):
+        try:
+            with open(AGY_HOOKS, encoding="utf-8-sig") as f:
+                cfg = json.load(f)
+            active = isinstance(cfg, dict) and cfg.get("agent-buddy") == agy_config()
+        except (OSError, ValueError):
+            active = False
+        (ok if active else info)(f"Antigravity 桌面版 hooks：{'已注册' if active else '未接入'}")
+        if active and (st or {}).get("antigravity"):
+            ag = st["antigravity"]
+            info(f"Antigravity：{ag['label']}" + (f" · {ag['model']}" if ag.get("model") else ""))
+            for key, name in (("gemini", "Gemini"), ("3p", "Claude / GPT")):
+                quota = ag.get("quota", {}).get(key, {})
+                values = [f"{label}剩 {int(100 - quota[k] + 0.5)}%" for k, label in (("h5", "5 小时"), ("d7", "7 天")) if k in quota]
+                if values:
+                    info(f"Antigravity {name} 额度：" + " · ".join(values))
     pro = dsh_pro_home()
     if pro:
         ver = dsh_pro_version()
@@ -1271,8 +1332,8 @@ def setup(a):
         bad(f"缺少依赖 {e.name}：重新运行项目根目录的 setup")
         return 1
 
-    step(2, "注册 Claude Code / Codex / DeepSeek Harness 的 hooks（修改前自动备份）")
-    hooks_ok = claude_hooks(True) & codex_hooks(True) & deepseek_hooks(True)
+    step(2, "注册 Claude Code / Codex / DeepSeek Harness / Antigravity 的 hooks（修改前自动备份）")
+    hooks_ok = claude_hooks(True) & codex_hooks(True) & deepseek_hooks(True) & antigravity_hooks(True)
 
     step(3, "连接板子")
     if running_pid():
@@ -1335,9 +1396,9 @@ def setup(a):
         bad("bridge 没连上板子：检查 USB 线，或运行 buddy status 查看")
 
     if not hooks_ok:
-        bad("hooks 没注册成功（见第 2 步的提示）：改好配置文件后再运行一次 setup，否则屏幕收不到 Claude Code / Codex / DeepSeek 的状态")
+        bad("hooks 没注册成功（见第 2 步的提示）：改好配置文件后再运行一次 setup，否则屏幕收不到 Claude Code / Codex / DeepSeek / Antigravity 的状态")
     out("\n完成。接下来：")
-    out("  1. 重启已经打开的 Claude Code / Codex / dsh，让 hooks 生效（Codex 提示信任新 hook 时同意）")
+    out("  1. 重启已经打开的 Claude Code / Codex / dsh / Antigravity，让 hooks 生效（Codex 提示信任新 hook 时同意）")
     out("  2. 在板子的设置页可以调声音、连 Wi-Fi、标定雷达座位；屏幕颜色或方向不对见 docs/使用手册.md「屏幕冷启动校准」")
     out("  3. 可选：装 magpie（额度 / 用量 / 路由页的数据来源）")
     tool = r"bridge\buddy" if IS_WIN else "bridge/buddy"
@@ -1351,6 +1412,7 @@ def uninstall():
     claude_hooks(False)
     codex_hooks(False)
     deepseek_hooks(False)
+    antigravity_hooks(False)
     ok("已卸载（保留 Python 环境、日志与录屏；删掉整个项目目录即可彻底清除）")
 
 
@@ -1395,9 +1457,10 @@ def main():
     au = sub.add_parser("autostart")
     au.add_argument("onoff", choices=["on", "off"])
     hk = sub.add_parser("hooks")
+    hk.add_argument("--antigravity", action="store_true")
     hk.add_argument("onoff", choices=["on", "off"])
     ag = sub.add_parser("agents")
-    ag.add_argument("agent", nargs="?", choices=["claude", "codex", "deepseek"])
+    ag.add_argument("agent", nargs="?", choices=["claude", "codex", "deepseek", "antigravity"])
     ag.add_argument("onoff", nargs="?", choices=["on", "off"])
     fl = sub.add_parser("flash")
     fl.add_argument("--build", action="store_true", help="先用 arduino-cli 编译当前代码")
@@ -1432,10 +1495,12 @@ def main():
         return 0 if autostart(a.onoff == "on") else 1
     if a.cmd == "hooks":
         on = a.onoff == "on"
-        return 0 if claude_hooks(on) & codex_hooks(on) & deepseek_hooks(on) else 1
+        if a.antigravity:
+            return 0 if antigravity_hooks(on) else 1
+        return 0 if claude_hooks(on) & codex_hooks(on) & deepseek_hooks(on) & antigravity_hooks(on) else 1
     if a.cmd == "agents":
         if a.agent and not a.onoff:
-            bad("用法：buddy agents [claude|codex|deepseek on|off]")
+            bad("用法：buddy agents [claude|codex|deepseek|antigravity on|off]")
             return 1
         try:
             path = "/agents" if not a.agent else f"/agents?{a.agent}={1 if a.onoff == 'on' else 0}"
@@ -1443,8 +1508,8 @@ def main():
         except Exception:  # noqa: BLE001
             bad("bridge 未运行或串口未连接")
             return 1
-        names = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek"}
-        out(" · ".join(f"{names[k]}：{'开' if r['agents'][k] else '关'}" for k in names))
+        names = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek", "antigravity": "Antigravity"}
+        out(" · ".join(f"{names[k]}：{'开' if r['agents'][k] else '关'}" for k in names if k in r["agents"]))
         return 0
     if a.cmd == "flash":
         return 0 if flash(a.port, a.build, a.erase) else 1

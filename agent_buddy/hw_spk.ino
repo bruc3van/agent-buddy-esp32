@@ -177,6 +177,17 @@ void sfxPlay(const char *name) {
   } else if (!strcmp(name, "cpoke")) {  // 点 Codex：哔啵
     sfxTone(1568, 40, 0.25f, 1);
     sfxTone(1175, 70, 0.25f, 1);
+  } else if (!strcmp(name, "astart") || !strcmp(name, "apoke")) {
+    sfxTone(1175, 35, 0.23f, 1);
+    sfxTone(1760, 50, 0.21f, 1);
+  } else if (!strcmp(name, "adone")) {
+    for (int hz : {784, 1175, 1568, 1976}) sfxTone(hz, 85, 0.24f, 1);
+  } else if (!strcmp(name, "aalert")) {
+    sfxTone(1568, 120, 0.25f, 1);
+    sfxRest(50);
+    sfxTone(1175, 140, 0.25f, 1);
+  } else if (!strcmp(name, "aerror")) {
+    for (int hz : {740, 622, 494}) sfxTone(hz, 130, 0.25f, 1);
   } else if (!strcmp(name, "dstart")) {  // DeepSeek 用快速上滑的三角波，像冒一个水泡
     sfxTone(660, 25, 0.25f, 1);
     sfxTone(990, 35, 0.25f, 1);

@@ -253,7 +253,7 @@ void drawDeskProps(uint32_t now) {
 // ---------- 显示器：Agent 在干什么 ----------
 // 屏幕上的一块：显示一个 Agent 的状态。(x, w) 为这一块的范围，窄的时候内容跟着缩小
 // 显示器上现在显示的是什么：点显示器就进对应的页面（MON_CLAUDE / MON_CODEX / MON_DS 和 Agent 序号一致）
-enum { MON_CLAUDE, MON_CODEX, MON_DS, MON_SPLIT, MON_RADAR };
+enum { MON_CLAUDE, MON_CODEX, MON_DS, MON_AGY, MON_SPLIT, MON_RADAR };
 int monShow = MON_CLAUDE, monSplit[2] = {0, 1};  // 分屏时左右两半各是哪个 Agent
 
 void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
@@ -269,7 +269,9 @@ void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
       lc = P_DIM;
       break;
     case M_THINKING:
-      if (a == 1) {  // Codex：三个点
+      if (a == 3) {
+        drawIcon8(IC_AGY8, cx - 12, cy - 12 + (int)(sinf(now / 220.0f) * 3), 3, agColor(a));
+      } else if (a == 1) {  // Codex：三个点
         for (int i = 0; i < 3; i++) gfx->fillRect(cx - 16 + i * 14, cy - 2 - ((now / 300) % 3 == i ? 4 : 0), 6, 6, C_CODEX);
       } else if (a == 2) {  // DeepSeek：同官方，鲸鱼尾巴一下下甩
         drawIcon8(IC_DSTAIL8[dsTailFrame(now)], cx - (narrow ? 8 : 12), cy - (narrow ? 10 : 14), narrow ? 2 : 3, C_DS);
@@ -451,10 +453,10 @@ void drawSceneClawd(uint32_t now) {
 }
 
 // 「谁完成了几个任务」：只有一方时「期间 Claude 完成了 3 个任务」，多方都有时「期间完成 5 个任务（Claude 3 · Codex 2）」
-String doneSummary(int cl, int cx, int ds, const char *when) {
-  int n[3] = {cl, cx, ds}, who = 0, total = 0;
+String doneSummary(int cl, int cx, int ds, int agy, const char *when) {
+  int n[AG_N] = {cl, cx, ds, agy}, who = 0, total = 0;
   String parts;
-  for (int a = 0; a < 3; a++) {
+  for (int a = 0; a < AG_N; a++) {
     if (!agOn(a) || !n[a]) continue;
     who++;
     total += n[a];
@@ -462,7 +464,7 @@ String doneSummary(int cl, int cx, int ds, const char *when) {
   }
   if (!who) return "";
   if (who == 1)
-    for (int a = 0; a < 3; a++)
+    for (int a = 0; a < AG_N; a++)
       if (agOn(a) && n[a]) return String(when) + " " + agName(a) + " 完成了 " + n[a] + " 个任务";
   return String(when) + "完成 " + total + " 个任务（" + parts + "）";
 }
@@ -471,16 +473,16 @@ String doneSummary(int cl, int cx, int ds, const char *when) {
 void drawGreeting(uint32_t now) {
   if (!backAt || now - backAt > 12000) return;
   String l1 = "欢迎回来，你离开了 " + (backAway < 3600 ? String(backAway / 60) + " 分钟" : fmtDuration(backAway));
-  String l2 = doneSummary(backDone, backCx, backDs, "期间");
+  String l2 = doneSummary(backDone, backCx, backDs, backAgy, "期间");
   if (!l2.length()) l2 = "期间没有新任务";
   if (backWait) l2 += "，" + String(backWait) + " 个等你确认";
-  int w = max(pxW(l1, 1), pxW(l2, 1)) + 24;
+  int w = min(452, max(pxW(l1, 1), pxW(l2, 1)) + 24);
   // 气泡底边离 Clawd 头顶（约 y=160）留出一条尾巴的长度，尾巴尖落在头顶正上方（Clawd 中线 x=100）
   int x = 14, y = 94;
   pxPanel(x, y, w, 50, P_PANEL, P_DIM, false);  // 和其它气泡一样：深色底、细边
   if (agOn(0)) pxBubbleTail(106, y + 50, P_DIM);  // 尾巴尖在 x≈100（Claude 关掉后不留一条指向空处的尾巴）
   pxText(l1, x + 12, y + 21, P_TEXT, 1);
-  pxText(l2, x + 12, y + 40, backWait ? C_CLAUDE : P_DIM, 1);
+  pxMarquee(l2, x + 12, y + 40, backWait ? C_CLAUDE : P_DIM, 1, w - 24);
 }
 
 // ---------- 底部组件 ----------
@@ -504,14 +506,14 @@ void dockQuotaLine(const char *name, uint16_t tint, float used, int x, int y, in
 // 一行余额：DeepSeek 没有额度窗口，右边直接写余额
 void dockBalLine(int x, int y, int w) {
   gfx->fillRect(x, y - 6, 6, 6, agColor(2));
-  pxText("DeepSeek", x + 10, y, P_DIM, 1);
+  pxText(w < 110 ? "DS" : "DeepSeek", x + 10, y, P_DIM, 1);
   String b = dsBal.length() ? dsBal : String("—");
   pxText(b, x + w - pxW(b, 1), y, !dsBal.length() ? P_DIM : (dsBalOk ? P_GREEN : P_RED), 1);
 }
 
 // 底栏：启用的 Agent 按固定顺序平分一行。上行是状态（干活时右边是用时），下行是额度条（DeepSeek 是余额）
 void dockRect(int k, int n, int &x, int &w) {
-  const int total = 464, gap = n == 3 ? 7 : 10;  // 三个全开时和原布局一致：x=8/165/322，宽 150
+  const int total = 464, gap = n == 4 ? 6 : n == 3 ? 7 : 10;  // 三个全开时和原布局一致：x=8/165/322，宽 150
   w = (total - (n - 1) * gap) / n;
   x = 8 + k * (w + gap);
 }
@@ -531,7 +533,8 @@ void drawDock(uint32_t now) {
     int tw = tm.length() ? pxW(tm, 1) + 6 : 0;
     if (tm.length()) pxText(tm, x + w - 10 - pxW(tm, 1), DOCK_Y + 17, P_DIM, 1);
     pxMarquee(t, x + 10, DOCK_Y + 17, wait ? agHi(a) : (busy ? P_TEXT : P_DIM), 1, w - 20 - tw);
-    if (a == 2) dockBalLine(x + 10, DOCK_Y + 34, w - 20);
+    if (a == 3) agyDock(x + 10, DOCK_Y + 34, w - 20);
+    else if (a == 2) dockBalLine(x + 10, DOCK_Y + 34, w - 20);
     else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x + 10, DOCK_Y + 34, w - 20);
   }
 }
@@ -569,6 +572,7 @@ void drawHomeScene(uint32_t now) {
   lastTripN = tn;
   drawBirdPx2(wag28[wagFrame(now, sceneFlapAt)], WAG28_SIZE, MON_X + MON_W - 62, MON_Y - 52, magpieOnline ? P_TEXT : P_DIM);
   if (agOn(0)) drawSceneClawd(now);
+  if (agOn(3)) drawAgyPet(178, 67, 2, agyMode, now);
   drawGreeting(now);
   drawDock(now);
 }
@@ -589,6 +593,9 @@ void sceneTap(int x, int y) {
   }
   if (x >= MON_X + MON_W - 70 && x < MON_X + MON_W && y < MON_Y + 10) {
     setScreen(SCR_MAGPIE);  // 喜鹊
+  } else if (agOn(3) && x >= 144 && x < 212 && y < MON_Y) {
+    buddyAgent = 3;
+    setScreen(SCR_BUDDY);
   } else if (agOn(2) && x >= TK_X - 4 && y < TK_Y + TK_H + 7) {
     buddyAgent = 2;  // 鱼缸里的小鲸鱼：DeepSeek
     setScreen(SCR_BUDDY);
@@ -748,6 +755,7 @@ void drawStandbyClock(uint32_t now) {
   gfx->fillRect(237, FC_Y + FC_H / 2 + 16, 6, 6, dot);
   sbSleepers(90, 420, FC_Y, 4, now);
   sbMagpie(362, FC_Y - 26, now);
+  if (agOn(3)) drawAgyPet(300, FC_Y - 9, 1, M_SLEEP, now);
   // 离座时是远看：启用的 Agent 平分一行，每列一行额度（DeepSeek 是余额）+ 一行 16px 大字「完成 N 个」；
   // 等你确认的那一列边框闪，大字换成「等你确认」
   int list[AG_N], an = agList(list);
@@ -760,7 +768,8 @@ void drawStandbyClock(uint32_t now) {
       uint16_t c = (now / 400) % 2 ? agHi(a) : agColor(a);
       for (int k2 = 0; k2 < 2; k2++) gfx->drawRect(x - 8 + k2, 206 + k2, sw + 16 - 2 * k2, 62 - 2 * k2, c);
     }
-    if (a == 2) dockBalLine(x, 226, sw);
+    if (a == 3) agyDock(x, 226, sw);
+    else if (a == 2) dockBalLine(x, 226, sw);
     else dockQuotaLine(agName(a), agColor(a), a ? cxH5Used : h5Used, x, 226, sw);
     int dn = doneDay == t.days ? doneToday[a] : 0;
     String d = m == M_OFFLINE ? String("未连接") : wait ? String("等你确认") : dn ? "完成 " + String(dn) + " 个" : String("今天还没完成");
