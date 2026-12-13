@@ -130,6 +130,19 @@ void wifiForget() {
   wMsg = "已断开并忘记";
 }
 
+void wifiApplyJson(JsonDocument &doc) {
+  if ((doc["forget"] | 0) == 1) {
+    wifiForget();
+    Host.println("WIFI {\"ok\":1,\"state\":\"forgotten\"}");
+    return;
+  }
+  const char *ssid = doc["ssid"] | "";
+  const char *pass = doc["pass"] | "";
+  if (!ssid[0]) return;
+  wifiReportPending = true;
+  wifiConnect(String(ssid), String(pass));
+}
+
 void wifiTick() {
   static bool ntpStarted = false;  // 连上 Wi-Fi 后开始网络对时（之后系统自己定时校准）
   if (!ntpStarted && WiFi.status() == WL_CONNECTED) {
@@ -187,10 +200,29 @@ void wifiTick() {
       prefs.putString("wssid", wSavedSsid);
       prefs.putString("wpass", wSavedPass);
       wMsg = "";
+      if (wifiReportPending) {
+        wifiReportPending = false;
+        JsonDocument res;
+        res["ok"] = 1;
+        res["ssid"] = wSavedSsid;
+        res["ip"] = WiFi.localIP().toString();
+        Host.print("WIFI ");
+        serializeJson(res, Host);
+        Host.println();
+      }
     } else if (millis() - wConnStart > 15000) {
       wConnecting = false;
       WiFi.disconnect();
       wMsg = "连接失败：密码错误或信号太弱";
+      if (wifiReportPending) {
+        wifiReportPending = false;
+        JsonDocument res;
+        res["ok"] = 0;
+        res["error"] = wMsg;
+        Host.print("WIFI ");
+        serializeJson(res, Host);
+        Host.println();
+      }
     }
   }
 }
@@ -257,7 +289,7 @@ int drawWifiPane(int y, uint32_t now) {
     pxWifiIcon(x0 + 12, y + 10, wConnecting ? (now / 250) % 4 : -1, P_DIM, 3);
     bool fail = wMsg.startsWith("连接失败");
     pxU(wConnecting ? String("正在连接") : (fail ? String("连接失败") : String("未连接")), x0 + 58, y + 22, fail ? P_RED : P_TEXT);
-    String sub = wConnecting ? fitU(wPendSsid, w - 80) + "…" : (fail ? String("密码错误或信号太弱，再试一次") : String("从下方选择一个网络"));
+    String sub = wConnecting ? fitU(wPendSsid, w - 80) + "…" : (fail ? String("密码错误或信号太弱，再试一次") : String("仅支持 2.4GHz · 从下方选择"));
     pxText(sub, x0 + 58, y + 42, P_DIM, 1);
   }
   y += 60;
@@ -274,7 +306,7 @@ int drawWifiPane(int y, uint32_t now) {
   drawWifiScanBtn(y);
   y += 20;
   if (!wnN) {  // 扫描中的状态只在右边说一次；没扫到才在这里说
-    if (!wScanning) pxText("没有找到网络", x0 + w / 2 - pxW("没有找到网络", 1) / 2, y + 30, P_DIM, 1);
+    if (!wScanning) pxText("没有找到 2.4GHz 网络", x0 + w / 2 - pxW("没有找到 2.4GHz 网络", 1) / 2, y + 30, P_DIM, 1);
     return y + 48 - y0;
   }
   pxPanel(x0, y, w, wnN * W_ROW + 6, P_PANEL, P_EDGE, true);
@@ -328,6 +360,7 @@ void wifiHit(int id) {
 // 5 行，每行 10 个单位宽；特殊键用单位宽度表示
 const char *KB_L[3] = {"qwertyuiop", "asdfghjkl.", "zxcvbnm"};
 const char *KB_S[3] = {"!@#$%^&*()", "-_=+[]{}\\|", ";:'\",/?"};
+const char *KB_S2[3] = {"`~<>./?\\|!", "@#$%^&*()-", "_+=[]{}"};
 const int KB_Y = 96, KB_H = 32, KB_GAP = 3, KB_KW = 46;
 
 // 第 r 行第 i 个键的位置与内容；返回该行键数。label 为显示文字，code 为输入字符（0 表示特殊键）
@@ -343,7 +376,7 @@ int kbRow(int r, int i, int &x, int &w, String &label, char &code) {
     return 10;
   }
   if (r == 1 || r == 2) {
-    const char *row = kbSym ? KB_S[r - 1] : KB_L[r - 1];
+    const char *row = kbSym ? (kbShift ? KB_S2[r - 1] : KB_S[r - 1]) : KB_L[r - 1];
     x = 8 + i * (KB_KW + 1);
     w = KB_KW - 2;
     code = row[i];
@@ -352,8 +385,8 @@ int kbRow(int r, int i, int &x, int &w, String &label, char &code) {
     return 10;
   }
   if (r == 3) {  // ⇧ + 7 键 + ⌫
-    const char *row = kbSym ? KB_S[2] : KB_L[2];
-    if (i == 0) { x = 8; w = KB_KW + KB_KW / 2 - 2; label = kbSym ? "" : (kbShift ? "大写" : "小写"); return 9; }
+    const char *row = kbSym ? (kbShift ? KB_S2[2] : KB_S[2]) : KB_L[2];
+    if (i == 0) { x = 8; w = KB_KW + KB_KW / 2 - 2; label = kbSym ? (kbShift ? "#+=" : "~<>") : (kbShift ? "大写" : "小写"); return 9; }
     if (i == 8) { x = 8 + KB_KW + KB_KW / 2 + 7 * (KB_KW + 1); w = 472 - x; label = "退格"; return 9; }
     x = 8 + KB_KW + KB_KW / 2 + (i - 1) * (KB_KW + 1);
     w = KB_KW - 2;
@@ -434,13 +467,14 @@ void keyboardTap(int x, int y, uint32_t now) {
     kbFlashAt = now;
     if (code) {
       if (kbText.length() < 63) kbText += code;
-      if (kbShift && r != 0) kbShift = false;  // 大写只作用一次
+      if (!kbSym && kbShift && r != 0) kbShift = false;  // 大写只作用一次；符号页保持当前页
     } else if (r == 3 && i == 0) {
-      if (!kbSym) kbShift = !kbShift;
+      kbShift = !kbShift;
     } else if (r == 3 && i == 8) {
       if (kbText.length()) kbText.remove(kbText.length() - 1);
     } else if (r == 4 && i == 0) {
       kbSym = !kbSym;
+      kbShift = false;
     } else if (r == 4 && i == 2) {
       kbShow = !kbShow;
     } else if (r == 4 && i == 3) {

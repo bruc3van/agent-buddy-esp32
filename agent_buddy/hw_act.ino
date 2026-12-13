@@ -62,7 +62,6 @@ float typingRate() {
 bool userAway() {
   uint32_t now = millis();
   if (lastTouchAt && now - lastTouchAt < 60000) return false;
-  if (radarActive()) return radarSaysAway();  // 有雷达：座位区 60 秒没人才算离开（看视频不碰键盘也不算）
   if (actFresh()) return actInpSec >= 300;
   return now > 600000 && now - lastTouchAt > 600000 && now - micLastSoundMs > 600000;
 }
@@ -238,9 +237,9 @@ void reactPost(int r, uint32_t now) {
 }
 
 // ---------- 节能与唤醒 ----------
-// 你离开（雷达看到座位没人 / 没雷达时看键鼠和声音）→ 麦克风暂停；离开满 N 分钟 → 开着「离开时显示时钟」就把时钟
+// 你离开（看键鼠和声音）→ 麦克风暂停；离开满 N 分钟 → 开着「离开时显示时钟」就把时钟
 // 调暗到约 10%（远远还能看时间），夜里 23:00～7:00 或者关了时钟才熄屏（背光关、不再画）。
-// 你回来（雷达看到你、碰一下屏幕、Mac 上有键鼠操作）→ 马上亮屏、恢复麦克风。雷达本身一直开着，用来唤醒。
+// 你回来（碰一下屏幕、Mac 上有键鼠操作）→ 马上亮屏、恢复麦克风。
 void wakeUp(uint32_t now) {
   if (screenOff) {
     screenOff = false;

@@ -29,6 +29,12 @@ void printRight(const String &s, int rx, int y, uint16_t color) {
   printAt(s, rx - textW(s), y, color);
 }
 
+void drawIcon8(const char *const *g, int x, int y, int sc, uint16_t c) {
+  for (int r = 0; r < 8; r++)
+    for (int k = 0; k < 8; k++)
+      if (g[r][k] == '1') gfx->fillRect(x + k * sc, y + r * sc, sc, sc, c);
+}
+
 // ---------- magpie 喜鹊（2bit 灰度帧，见 magpie_wag.h）----------
 void drawBird(const uint8_t *frame, int size, int x, int y, uint16_t bg, uint16_t fg) {
   uint16_t lv[4] = {bg, mix565(bg, fg, 90), mix565(bg, fg, 175), fg};
@@ -130,14 +136,10 @@ void homeTap(int x, int y) {
     setScreen(SCR_SET);
     return;
   }
-  for (int i = 0; i < homeAlertN; i++)  // 异常提示：电量 → 关于，Wi-Fi → Wi-Fi，麦克风 → 声音，有人靠近 → 雷达页
+  for (int i = 0; i < homeAlertN; i++)  // 异常提示：电量 → 关于，Wi-Fi → Wi-Fi，麦克风 → 声音
     if (y < 40 && x >= homeAlertX[i] - 5 && x < homeAlertX[i] + homeAlertW[i] + 5) {
-      if (homeAlertSec[i] < 0) {
-        setScreen(SCR_RADAR);
-      } else {
-        setSec = homeAlertSec[i];
-        setScreen(SCR_SET);
-      }
+      setSec = homeAlertSec[i];
+      setScreen(SCR_SET);
       return;
     }
   sceneTap(x, y);

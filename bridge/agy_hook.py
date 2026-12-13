@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -6,6 +7,10 @@ from pathlib import Path
 BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"
 TOOLS = {"run_command": "Bash", "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
          "search_web": "WebSearch", "ask_question": "request_user_input", "spawn_subagent": "Agent"}
+
+
+def norm_path(path):
+    return os.path.normcase(str(Path(path).expanduser().resolve()))
 
 
 def turn_tokens(path):
@@ -30,10 +35,10 @@ def event_data(name, data):
         return None
     # 三个客户端共用 hooks.json，只处理桌面版的会话。
     folder = BRAIN / sid
-    if folder.parent != BRAIN or sid in (".", ".."):
+    if norm_path(folder.parent) != norm_path(BRAIN) or sid in (".", ".."):
         return None
-    transcript = Path(data.get("transcriptPath") or "").expanduser()
-    if transcript.parent != folder / ".system_generated" / "logs":
+    transcript = Path(data.get("transcriptPath") or "")
+    if norm_path(transcript.parent) != norm_path(folder / ".system_generated" / "logs"):
         return None
     if transcript.name not in ("transcript_full.jsonl", "transcript.jsonl"):
         return None
@@ -69,7 +74,7 @@ def main(name, url):
         ev = event_data(name, json.load(sys.stdin.buffer))
         if ev:
             req = urllib.request.Request(url, data=json.dumps(ev).encode(), headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=0.5).close()
+            urllib.request.urlopen(req, timeout=0.2).close()
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     # allow 保留 Antigravity 的默认审批策略。

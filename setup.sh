@@ -12,7 +12,9 @@ if ! command -v uv >/dev/null 2>&1; then
     PATH="$HOME/.local/bin:$PATH"
   fi
 fi
-[ -x bridge/.venv/bin/python ] || uv venv -q --python 3.12 bridge/.venv
-uv pip install -q --python bridge/.venv/bin/python -r bridge/requirements.txt
-chmod +x bridge/*.sh bridge/buddy
+if [ ! -x bridge/.venv/bin/python ]; then
+  uv venv -q --python 3.12 bridge/.venv || { echo "创建 Python 环境失败；如网络受限，可设 UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple 后重试"; exit 1; }
+fi
+uv pip install -q --python bridge/.venv/bin/python -r bridge/requirements.txt || { echo "安装依赖失败；如网络受限，可设 UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple 后重试"; exit 1; }
+chmod +x setup.sh bridge/*.sh bridge/buddy
 exec bridge/.venv/bin/python bridge/buddy.py setup "$@"

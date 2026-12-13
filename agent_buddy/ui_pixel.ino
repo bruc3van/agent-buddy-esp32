@@ -411,7 +411,6 @@ void drawHomeTopBar(uint32_t now) {
     pxText(t, x + 28, 23, wa == 1 ? P_DIM : C_YELLOW, 1);
   }
   if (!micOn) drawMicBadge(alert(14, 0), 10);  // 麦克风没开：灰色话筒 + 红斜杠
-  if (privacyOn) drawRadarBadge(alert(24, -1), 10);  // 雷达看到有人靠近（黄色光点），点了进雷达页
 }
 
 // ---------- Agent Buddy 右侧面板 ----------

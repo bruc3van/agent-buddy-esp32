@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Agent Buddy 管理工具（macOS / Windows 通用）。新电脑、新板子从项目根目录的 setup.sh / setup.cmd 开始，它会调用这里的 setup。
 
-  buddy setup               一键配置：hooks → 检测板子 → 烧录固件（需要时）→ 开机自启 → 启动 → 自检
+  buddy setup [--port P] [--wifi]
+                            一键配置：hooks → 检测板子 → 烧录固件（需要时）→ 开机自启 → 启动 → 自检
   buddy start | stop | restart
   buddy status              进程、串口、板子固件、hooks、magpie 等逐项检查
   buddy logs [-f]           看日志
@@ -12,13 +13,19 @@
   buddy hooks on|off [--antigravity]  注册或移除 hooks，加 --antigravity 时只修改 Antigravity 桌面版配置
   buddy agents [claude|codex|deepseek|antigravity on|off]
                             查看或修改屏幕上启用哪些 Agent（保存在板子上）
+  buddy wifi [SSID] [密码] [--forget]
+                            经 USB 为板子配置或忘记 Wi-Fi（仅支持 2.4GHz）
+  buddy screen [--inv 0|1] [--rot 0..3]
+                            校准屏幕反色与旋转方向（保存在板子上）
   buddy record [秒] | snap | gamma [值]
-  buddy pair --wifi         没有 USB 时和板子配对（板子上先打开 设置 → 电脑 → 添加电脑，核对 6 位验证码）
+  buddy pair --wifi [--ip IP]
+                            没有 USB 时和板子配对（板子上先打开 设置 → 连接 → 添加电脑，核对 6 位验证码）
   buddy uninstall
 """
 
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
 import re
@@ -29,6 +36,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 
 import host
@@ -48,6 +56,9 @@ URL = f"http://127.0.0.1:{PORT}"
 ESPRESSIF_VID = 0x303A
 
 IS_WIN, IS_MAC = host.IS_WIN, host.IS_MAC
+TOOL = r"bridge\buddy" if IS_WIN else "bridge/buddy"
+CONFIG_FILE = os.path.join(STATE, "config.json")
+DEVICE_FILE = os.path.join(STATE, "device.json")
 VENV = os.path.join(BRIDGE, ".venv")
 PY = os.path.join(VENV, "Scripts", "python.exe") if IS_WIN else os.path.join(VENV, "bin", "python")
 PYW = os.path.join(VENV, "Scripts", "pythonw.exe") if IS_WIN else PY  # Windows 后台运行不弹黑窗口
@@ -119,11 +130,22 @@ def ask(question, default=True):
     return default if not a else a in ("y", "yes", "是", "好")
 
 
-def http(method, path, timeout=3):
-    req = urllib.request.Request(URL + path, method=method, data=b"{}" if method == "POST" else None,
+def http(method, path, body=None, timeout=3):
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else (b"{}" if method == "POST" else None)
+    req = urllib.request.Request(URL + path, method=method, data=raw,
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode("utf-8", "replace")
+        try:
+            err = json.loads(msg).get("error")
+            if err:
+                raise RuntimeError(err) from e
+        except ValueError:
+            pass
+        raise
 
 
 def bridge_status():
@@ -450,15 +472,47 @@ def tail(n=50, follow=False):
         pass
 
 
+def save_config(updates):
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {}
+    for k, v in updates.items():
+        if v is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = v
+    write_atomic(CONFIG_FILE, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 # ---------------- 板子 ----------------
-def find_port():
-    if host.env("PORT"):
-        return host.env("PORT")
+def find_ports():
     from serial.tools import list_ports
-    for p in list_ports.comports():
-        if p.vid == ESPRESSIF_VID:
-            return p.device.replace("/dev/tty.", "/dev/cu.")
-    return None
+    return [p.device.replace("/dev/tty.", "/dev/cu.") for p in list_ports.comports() if p.vid == ESPRESSIF_VID]
+
+
+def find_port():
+    p = host.env("PORT") or load_config().get("port")
+    if p:
+        return p
+    ports = find_ports()
+    return ports[0] if ports else None
 
 
 def wait_port(timeout):
@@ -551,7 +605,7 @@ def flash(port=None, build=False, erase=False):
         if okd:
             ok(f"烧录完成：{man['version']}")
         else:
-            bad("烧录失败。新板子如果连不上：按住板子上的 BOOT 键，点一下 RST，松开 BOOT，再运行 buddy flash")
+            bad(f"烧录失败。新板子如果连不上：按住板子上的 BOOT 键，点一下 RST，松开 BOOT，再运行 {TOOL} flash")
         return okd
     finally:
         if was:
@@ -617,6 +671,33 @@ def status_cmd():
     return cmd_path(os.path.join(BRIDGE, "statusline.sh"))
 
 
+def app_exists(mac_path, win_rel_paths):
+    if IS_MAC:
+        return os.path.exists(mac_path)
+    if IS_WIN:
+        base = os.environ.get("LOCALAPPDATA", "")
+        return any(os.path.exists(os.path.join(base, *rel)) for rel in win_rel_paths)
+    return False
+
+
+def detect_agents():
+    """检测四大主流 Agent 在本机的安装与初始化状态。"""
+    claude_app = app_exists("/Applications/Claude.app", [("Programs", "Claude"), ("AnthropicClaude",)])
+    codex_app = app_exists("/Applications/Codex.app", [("Programs", "Codex"), ("Programs", "OpenAI Codex")])
+    agy_app = app_exists("/Applications/Antigravity.app", [("Programs", "Antigravity")])
+    dsh_official_cli = os.path.exists(DSH_DESKTOP_CLI) or bool(shutil.which("dsh"))
+    dsh_alt = bool(dsh_alt_version())
+    dsh_pro = bool(dsh_pro_home())
+    return {
+        "claude": os.path.isdir(os.path.dirname(CLAUDE_SETTINGS)) or bool(shutil.which("claude")) or claude_app,
+        "codex": os.path.isdir(CODEX_DIR) or bool(shutil.which("codex")) or codex_app,
+        "codex_init": os.path.isdir(CODEX_DIR) or bool(shutil.which("codex")),
+        "deepseek": os.path.isdir(DSH_HOME) or dsh_official_cli or dsh_alt or dsh_pro,
+        "antigravity": os.path.isdir(AGY_HOME) or agy_app,
+        "antigravity_init": os.path.isdir(AGY_HOME),
+    }
+
+
 def agy_config():
     cmd = f"{cmd_path(PY)} {cmd_path(AGY_CMD)}"
     group = {"enabled": True}
@@ -628,6 +709,10 @@ def agy_config():
 
 def antigravity_hooks(on):
     if on and not os.path.isdir(AGY_HOME):
+        if app_exists("/Applications/Antigravity.app", [("Programs", "Antigravity")]):
+            bad(f"检测到 Antigravity 桌面版但还没打开过：先打开一次，再运行 {TOOL} hooks on")
+            return False
+        info("没装 Antigravity，跳过")
         return True
     try:
         with open(AGY_HOOKS, encoding="utf-8-sig") as f:
@@ -645,7 +730,10 @@ def antigravity_hooks(on):
     if key in cfg and "agy_hook.py" not in json.dumps(cfg[key]):
         bad(f"保留已有的同名 hook 组：{AGY_HOOKS}")
         return False
-    if (on and cfg.get(key) == group) or (not on and key not in cfg):
+    if on and cfg.get(key) == group:
+        ok("Antigravity 桌面版 hooks 已是最新")
+        return True
+    if not on and key not in cfg:
         return True
     if on:
         cfg[key] = group
@@ -660,6 +748,9 @@ def antigravity_hooks(on):
 
 def claude_hooks(on):
     """~/.claude/settings.json：注册 / 移除 hooks 与 statusline。认得出仓库搬家前留下的旧路径，一并换掉。"""
+    if on and not os.path.exists(CLAUDE_SETTINGS) and not detect_agents()["claude"]:
+        info("没装 Claude Code，跳过")
+        return True
     try:
         with open(CLAUDE_SETTINGS, encoding="utf-8-sig") as f:  # 有的编辑器会存成带 BOM 的 UTF-8
             cfg = json.load(f)
@@ -755,6 +846,9 @@ def _codex_have(text, ours):
 def codex_hooks(on):
     """~/.codex/config.toml：在末尾追加 / 移除每个事件一段 [[hooks.X]]（async）。没装 Codex 就跳过。"""
     if not os.path.isdir(CODEX_DIR) and not shutil.which("codex"):
+        if on and app_exists("/Applications/Codex.app", [("Programs", "Codex"), ("Programs", "OpenAI Codex")]):
+            bad(f"检测到 Codex 桌面版但还没打开过：先打开一次，再运行 {TOOL} hooks on")
+            return False
         info("没装 Codex，跳过")
         return True
     try:
@@ -911,23 +1005,25 @@ def dsh_pro_version():
 
 
 def dsh_pro_exe():
-    for name in ("DSH Desktop Pro.exe", "DSH Desktop.exe"):
-        p = os.path.join(DSH_ALT_APP, name)
+    names = ("DSH Desktop Pro.exe", "DSH Desktop.exe") if IS_WIN else ("DSH Desktop Pro", "DSH Desktop")
+    sub = () if IS_WIN else ("Contents", "MacOS")
+    for name in names:
+        p = os.path.join(DSH_ALT_APP, *sub, name)
         if os.path.exists(p):
             return p
     return None
 
 
 def dsh_pro_cli(home):
-    if not IS_WIN:
-        return None
     exe = dsh_pro_exe()
-    if not exe or not os.path.exists(DSH_PRO_LAUNCHER) or not os.path.exists(DSH_PRO_ASAR):
+    launcher = DSH_PRO_LAUNCHER if IS_WIN else os.path.join(DSH_ALT_APP, "Contents", "Resources", "dsh-cli.mjs")
+    asar = DSH_PRO_ASAR if IS_WIN else os.path.join(DSH_ALT_APP, "Contents", "Resources", "dsh-runtime", "app.asar")
+    if not exe or not os.path.exists(launcher) or not os.path.exists(asar):
         return None
     env = os.environ.copy()
     env.update(DSH_HOME=home, ELECTRON_RUN_AS_NODE="1",
-               DSH_DESKTOP_RUNTIME_ENTRY=os.path.join(DSH_PRO_ASAR, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"))
-    return [exe, DSH_PRO_LAUNCHER], env
+               DSH_DESKTOP_RUNTIME_ENTRY=os.path.join(asar, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"))
+    return [exe, launcher], env
 
 
 def dsh_pro_plugin_version(home, pkg):
@@ -1058,12 +1154,34 @@ def dsh_desktop_version():
     return None
 
 
-def dsh_plugin_version(pkg):
+def dsh_plugin_version(pkg, profile="desktop"):
     try:
-        with open(os.path.join(DSH_HOME, "profiles", "desktop", "node_modules", *pkg.split("/"), "package.json"), encoding="utf-8") as f:
+        with open(os.path.join(DSH_HOME, "profiles", profile, "node_modules", *pkg.split("/"), "package.json"), encoding="utf-8") as f:
             return json.load(f).get("version")
     except (OSError, ValueError):
         return None
+
+
+def dsh_profile_ready(profile):
+    """确认某个官方 dsh profile 已装有 hooks 插件；缺插件时尝试用 dsh CLI 安装。"""
+    if profile == "desktop":
+        return dsh_desktop_plugin()
+    if dsh_plugin_version(DSH_PLUGIN, profile) and dsh_plugin_version(DSH_PROTOCOL, profile):
+        return True
+    cli = shutil.which("dsh") or (DSH_DESKTOP_CLI if os.path.exists(DSH_DESKTOP_CLI) else None)
+    if not cli:
+        bad(f"DeepSeek Harness {profile} profile 缺少 {DSH_PLUGIN} 插件且未找到 dsh 命令，跳过写入")
+        return False
+    ver = dsh_desktop_version() if cli == DSH_DESKTOP_CLI else None
+    specs = [f"{p}@{ver}" if ver else p for p in (DSH_PLUGIN, DSH_PROTOCOL)]
+    info(f"DeepSeek Harness {profile}：安装 {'、'.join(specs)}")
+    r = subprocess.run([cli, "plugin", "--profile", profile, "add", *specs],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW if IS_WIN else 0)
+    if r.returncode:
+        bad(f"DeepSeek Harness {profile} 安装插件失败：" + (r.stderr or r.stdout).strip().splitlines()[-1][:160])
+        return False
+    return True
 
 
 def dsh_desktop_plugin():
@@ -1091,7 +1209,19 @@ def dsh_desktop_plugin():
     return True
 
 
-def dsh_patch_files():
+def has_official_dsh():
+    alt = bool(dsh_alt_version())
+    if os.path.exists(DSH_DESKTOP_CLI) or shutil.which("dsh"):
+        return True
+    if not os.path.isdir(DSH_HOME):
+        return False
+    if not alt:
+        return True
+    root = os.path.join(DSH_HOME, "profiles")
+    return any(os.path.exists(os.path.join(root, d, "package.json")) for d in (os.listdir(root) if os.path.isdir(root) else []) if d != "web")
+
+
+def dsh_patch_files(only_ready=False):
     """要挂插件的配置层：每个 profile 自己的 cordis.patch.yml（~/.dsh/profiles/*/）。
     桌面版只读 profile 自己这一层，不读 ~/.dsh/cordis.patch.yml，所以不能只写全局那一份；
     还没有任何 profile（只用 npx 跑过）时退回全局那一份。"""
@@ -1099,6 +1229,11 @@ def dsh_patch_files():
     profs = sorted(d for d in (os.listdir(root) if os.path.isdir(root) else [])
                    if os.path.exists(os.path.join(root, d, "package.json"))
                    and not (not IS_WIN and dsh_alt_version() and os.path.join(root, d) == DSH_ALT_PROFILE))  # macOS 版 web 由组合包挂插件；Windows 版照常写这一层
+    if only_ready:
+        profs = [d for d in profs if dsh_profile_ready(d)]
+        if not profs and not os.path.isdir(root):
+            return [DSH_PATCH]
+        return [os.path.join(root, d, "cordis.patch.yml") for d in profs]
     return [os.path.join(root, d, "cordis.patch.yml") for d in profs] or [DSH_PATCH]
 
 
@@ -1127,13 +1262,12 @@ def deepseek_hooks(on):
     dsh-hooks-claude-code 插件指向它。没装 dsh 就跳过。前后用标记行包起来，移除时只删这一段。"""
     desktop = os.path.exists(DSH_DESKTOP_CLI)
     pro = dsh_pro_home()
-    if not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop and not pro:
+    if not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop and not pro and not dsh_alt_version():
         info("没装 DeepSeek Harness（dsh），跳过")
         return True
     pro_ok = dsh_pro_hooks(on) if pro else True                 # DSH Desktop Pro（独立 home 的 web profile）
     alt_ok = dsh_alt_hooks(on) if dsh_alt_version() else True  # DSH Desktop（web profile）走组合包
-    official = desktop or bool(shutil.which("dsh")) or os.path.isdir(DSH_HOME)
-    official_ok = deepseek_hooks_official(on) if official else True
+    official_ok = deepseek_hooks_official(on) if has_official_dsh() else True
     return official_ok and alt_ok and pro_ok
 
 
@@ -1143,11 +1277,11 @@ def deepseek_hooks_official(on):
     # 桌面版第一次打开时才建 ~/.dsh/profiles/desktop；没打开过就写不进它读的那一层，写全局的它又不读
     unopened = on and desktop and not os.path.isdir(os.path.join(DSH_HOME, "profiles", "desktop"))
     if unopened and not os.path.isdir(os.path.join(DSH_HOME, "profiles")):
-        bad("DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 buddy hooks on")
+        bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
         return False
-    if on and not dsh_desktop_plugin():
+    targets = dsh_patch_files(only_ready=on)
+    if on and os.path.isdir(os.path.join(DSH_HOME, "profiles")) and not targets:
         return False
-    targets = dsh_patch_files()
     changed, backed = [], False
     for path in targets:
         done, bk = dsh_patch_edit(path, on)
@@ -1169,7 +1303,7 @@ def deepseek_hooks_official(on):
     if not changed and (have == want if on else have is None):
         ok("DeepSeek Harness hooks " + ("已是最新" if on else "本来就没有"))
         if unopened:
-            bad("DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 buddy hooks on")
+            bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
         return not unopened
     if on and have != want:
         write_atomic(DSH_HOOKS, want)
@@ -1179,16 +1313,33 @@ def deepseek_hooks_official(on):
     ok(f"DeepSeek Harness hooks 已{'写入' if on else '移除'}" + (f"（{where}" + ("，原文件已备份" if backed else "") + "）" if where else "")
        + ("；完全退出 dsh 再打开生效" if on else ""))
     if unopened:
-        bad("DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 buddy hooks on")
+        bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
     return not unopened
+
+
+def agy_cli_info():
+    exe = "agy.exe" if IS_WIN else "agy"
+    cands = [shutil.which(exe), shutil.which(os.path.expanduser("~/.local/bin/" + exe))]
+    if IS_MAC:
+        cands.append("/Applications/Antigravity.app/Contents/Resources/app/bin/agy")
+    cli = next((c for c in cands if c and os.path.exists(c)), None)
+    if not cli:
+        return None, False
+    opts = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 5,
+            "env": dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")}
+    try:
+        ver = subprocess.run([cli, "--version"], check=True, **opts).stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    return ver, bool(re.fullmatch(r"\d+\.\d+\.\d+", ver) and ver_tuple(ver) >= (1, 5, 22))
 
 
 # ---------------- 状态 ----------------
 def status():
     out("Agent Buddy 状态")
     pid = running_pid()
-    (ok if pid else bad)(f"bridge 进程：{'运行中（pid %s）' % pid if pid else '未运行（buddy start）'}")
-    (ok if autostart_enabled() else info)(f"开机自启：{'开' if autostart_enabled() else '关（buddy autostart on）'}")
+    (ok if pid else bad)(f"bridge 进程：{'运行中（pid %s）' % pid if pid else f'未运行（{TOOL} start）'}")
+    (ok if autostart_enabled() else info)(f"开机自启：{'开' if autostart_enabled() else f'关（{TOOL} autostart on）'}")
     st = bridge_status() if pid else None
     if st:
         kind, wifi = st.get("link"), st.get("wifi")
@@ -1197,9 +1348,16 @@ def status():
         elif kind == "wifi":
             ok(f"连接：Wi-Fi（板子 {wifi}）")
         elif kind == "standby":
-            info(f"连接：Wi-Fi 待命（板子 {wifi} 正在显示别的电脑；可在板子 设置 → 电脑 里设为首选）")
+            info(f"连接：Wi-Fi 待命（板子 {wifi} 正在显示别的电脑；可在板子 设置 → 连接 里设为首选）")
         elif "link" in st:
             bad("连接：没连上板子（插 USB 线，或确认板子已连 Wi-Fi 并配对过）")
+            ports = st.get("ports") if isinstance(st.get("ports"), list) else find_ports()
+            if ports:
+                info(f"检测到串口 {', '.join(ports)}（可能正被占用，或未运行 Agent Buddy 固件）")
+            else:
+                info("未检测到 USB 串口（检查是否使用可传数据的 USB-C 线）")
+            if IS_MAC and os.path.exists(DEVICE_FILE):
+                info("若走 Wi-Fi，请确认「系统设置 → 网络 → 防火墙」允许 python3 传入连接")
         else:  # 旧 bridge 没有 link 字段
             (ok if st.get("serial") else bad)("串口：" + ("已连接板子" if st.get("serial") else "没连上板子（检查 USB 线）"))
         d = st.get("display") or {}
@@ -1215,26 +1373,30 @@ def status():
             man = fw_bundle() or {}
             if fw and not str(fw).startswith("error:"):
                 newer = ver_tuple(man.get("version")) > ver_tuple(fw)
-                (info if newer else ok)(f"板子固件：{fw}" + (f"（firmware/ 有更新的 {man['version']}，buddy flash）" if newer else ""))
+                (info if newer else ok)(f"板子固件：{fw}" + (f"（firmware/ 有更新的 {man['version']}，{TOOL} flash）" if newer else ""))
             else:
-                info("板子固件：识别不出（出厂固件或旧版本，buddy flash 烧录）")
-    try:
-        with open(CLAUDE_SETTINGS, encoding="utf-8-sig") as f:  # 有的编辑器会存成带 BOM 的 UTF-8
-            cs = json.load(f)
-        n = sum(1 for ev in CLAUDE_EVENTS for g in (cs.get("hooks") or {}).get(ev, []) for h in g.get("hooks", [])
-                if h.get("command") == hook_cmd())
-        (ok if n == len(CLAUDE_EVENTS) else bad)(f"Claude Code hooks：{n}/{len(CLAUDE_EVENTS)}" + ("" if n == len(CLAUDE_EVENTS) else "（buddy hooks on）"))
-    except (OSError, ValueError):
-        bad("Claude Code hooks：没有 ~/.claude/settings.json（buddy hooks on）")
+                info(f"板子固件：识别不出（出厂固件或旧版本，{TOOL} flash 烧录）")
+    agents = detect_agents()
+    if os.path.exists(CLAUDE_SETTINGS) or agents["claude"]:
+        try:
+            with open(CLAUDE_SETTINGS, encoding="utf-8-sig") as f:  # 有的编辑器会存成带 BOM 的 UTF-8
+                cs = json.load(f)
+            n = sum(1 for ev in CLAUDE_EVENTS for g in (cs.get("hooks") or {}).get(ev, []) for h in g.get("hooks", [])
+                    if h.get("command") == hook_cmd())
+            (ok if n == len(CLAUDE_EVENTS) else bad)(f"Claude Code hooks：{n}/{len(CLAUDE_EVENTS)}" + ("" if n == len(CLAUDE_EVENTS) else f"（{TOOL} hooks on）"))
+        except (OSError, ValueError):
+            bad(f"Claude Code hooks：没有 ~/.claude/settings.json（{TOOL} hooks on）")
     if os.path.isdir(CODEX_DIR):
         try:
             with open(CODEX_CONFIG, "rb") as f:
                 cc = tomllib.load(f)
             n = sum(1 for ev in CODEX_EVENTS for g in (cc.get("hooks") or {}).get(ev, []) for h in g.get("hooks", [])
                     if h.get("command") == hook_cmd("codex"))
-            (ok if n == len(CODEX_EVENTS) else bad)(f"Codex hooks：{n}/{len(CODEX_EVENTS)}")
+            (ok if n == len(CODEX_EVENTS) else bad)(f"Codex hooks：{n}/{len(CODEX_EVENTS)}" + ("" if n == len(CODEX_EVENTS) else f"（{TOOL} hooks on）"))
         except (OSError, tomllib.TOMLDecodeError):
             bad("Codex hooks：读不了 ~/.codex/config.toml")
+    elif agents["codex"]:
+        bad(f"Codex 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
     if os.path.isdir(AGY_HOME):
         try:
             with open(AGY_HOOKS, encoding="utf-8-sig") as f:
@@ -1242,7 +1404,9 @@ def status():
             active = isinstance(cfg, dict) and cfg.get("agent-buddy") == agy_config()
         except (OSError, ValueError):
             active = False
-        (ok if active else info)(f"Antigravity 桌面版 hooks：{'已注册' if active else '未接入'}")
+        (ok if active else bad)(f"Antigravity 桌面版 hooks：{'已注册' if active else f'未接入（{TOOL} hooks on）'}")
+        agy_ver, agy_ok = agy_cli_info()
+        (ok if agy_ok else info)(f"Antigravity 额度（agy CLI）：{agy_ver or '未安装'}" + ("" if agy_ok else "（需要 agy >= 1.5.22 才能在屏幕显示额度）"))
         if active and (st or {}).get("antigravity"):
             ag = st["antigravity"]
             info(f"Antigravity：{ag['label']}" + (f" · {ag['model']}" if ag.get("model") else ""))
@@ -1251,6 +1415,8 @@ def status():
                 values = [f"{label}剩 {int(100 - quota[k] + 0.5)}%" for k, label in (("h5", "5 小时"), ("d7", "7 天")) if k in quota]
                 if values:
                     info(f"Antigravity {name} 额度：" + " · ".join(values))
+    elif agents["antigravity"]:
+        bad(f"Antigravity 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
     pro = dsh_pro_home()
     if pro:
         ver = dsh_pro_version()
@@ -1264,24 +1430,24 @@ def status():
             hooked = False
         hooked = hooked and os.path.exists(DSH_PRO_HOOKS)
         if not hooked:
-            bad("DSH Desktop Pro hooks：没有注册（buddy hooks on）")
+            bad(f"DSH Desktop Pro hooks：没有注册（{TOOL} hooks on）")
         elif not plug or not proto:
-            bad("DSH Desktop Pro hooks：缺 hooks 插件（buddy hooks on）")
+            bad(f"DSH Desktop Pro hooks：缺 hooks 插件（{TOOL} hooks on）")
         elif ver and (plug != ver or proto != ver):
-            bad(f"DSH Desktop Pro 内核已更新到 {ver}，hooks 插件还是 {plug}（buddy hooks on 更新，再重启）")
+            bad(f"DSH Desktop Pro 内核已更新到 {ver}，hooks 插件还是 {plug}（{TOOL} hooks on 更新，再重启）")
         else:
             ok(f"DSH Desktop Pro hooks：已注册，插件 {plug}")
     alt = dsh_alt_version()
     if alt:
         have, plug = dsh_alt_installed()
         if not have:
-            bad(f"DSH Desktop hooks：组合包没装（buddy hooks on 后在插件管理里装 file:{DSH_BUNDLE_DIR}）")
+            bad(f"DSH Desktop hooks：组合包没装（{TOOL} hooks on 后在插件管理里装 file:{DSH_BUNDLE_DIR}）")
         elif plug != alt:
-            bad(f"DSH Desktop 内核已更新到 {alt}，组合包里 hooks 插件还是 {plug}（buddy hooks on 后在插件管理里重新装）")
+            bad(f"DSH Desktop 内核已更新到 {alt}，组合包里 hooks 插件还是 {plug}（{TOOL} hooks on 后在插件管理里重新装）")
         else:
             (ok if os.path.exists(DSH_HOOKS) else bad)(f"DSH Desktop hooks：" + ("组合包已装，插件 " + alt if os.path.exists(DSH_HOOKS)
-                                                                             else "缺 ~/.dsh/agent-buddy-hooks.json（buddy hooks on）"))
-    if os.path.exists(DSH_DESKTOP_CLI) or shutil.which("dsh") or (os.path.isdir(DSH_HOME) and not alt):  # 官方桌面版 / 命令行版
+                                                                             else f"缺 ~/.dsh/agent-buddy-hooks.json（{TOOL} hooks on）"))
+    if has_official_dsh():  # 官方桌面版 / 命令行版
         hooked = os.path.exists(DSH_HOOKS)
         for path in dsh_patch_files():
             try:
@@ -1290,14 +1456,14 @@ def status():
             except OSError:
                 hooked = False
         if os.path.exists(DSH_DESKTOP_CLI) and not os.path.isdir(os.path.join(DSH_HOME, "profiles", "desktop")):
-            bad("DeepSeek Harness 桌面版：还没打开过（打开一次后运行 buddy hooks on）")
+            bad(f"DeepSeek Harness 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
         elif os.path.exists(DSH_DESKTOP_CLI) and not all(dsh_plugin_version(p) for p in (DSH_PLUGIN, DSH_PROTOCOL)):
-            bad("DeepSeek Harness 桌面版：缺 hooks 插件（buddy hooks on）")
+            bad(f"DeepSeek Harness 桌面版：缺 hooks 插件（{TOOL} hooks on）")
         elif os.path.exists(DSH_DESKTOP_CLI) and dsh_desktop_version() and any(
                 dsh_plugin_version(p) != dsh_desktop_version() for p in (DSH_PLUGIN, DSH_PROTOCOL)):
             bad(f"DeepSeek Harness 桌面版已更新到 {dsh_desktop_version()}，hooks 插件还是 {dsh_plugin_version(DSH_PLUGIN)}，"
-                "加载不了（buddy hooks on 更新，再重启桌面版）")
-        (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else "没有（buddy hooks on）"))
+                f"加载不了（{TOOL} hooks on 更新，再重启桌面版）")
+        (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else f"没有（{TOOL} hooks on）"))
     if alt or pro or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
         key = os.environ.get("DEEPSEEK_API_KEY") or os.path.exists(os.path.join(STATE, "deepseek_key"))
         info("DeepSeek 余额 / 用量：从 magpie 读" + ("；没开 magpie 时用 API Key 查余额" if key else "（没开 magpie 时可设 DEEPSEEK_API_KEY 查余额）"))
@@ -1318,6 +1484,47 @@ def status():
     info(f"日志：{LOG_FILE}")
 
 
+def choose_port(explicit=None):
+    if explicit:
+        save_config({"port": explicit})
+        return explicit
+    cfg_port = host.env("PORT") or load_config().get("port")
+    if cfg_port:
+        return cfg_port
+    ports = find_ports()
+    if len(ports) <= 1 or ASSUME_YES or not sys.stdin.isatty():
+        return ports[0] if ports else None
+    info("检测到多个 Espressif 串口：")
+    for i, p in enumerate(ports, 1):
+        out(f"    {i}) {p}")
+    try:
+        sel = input("  ? 选择串口编号 [1] ").strip()
+    except EOFError:
+        sel = ""
+    idx = int(sel) - 1 if sel.isdigit() and 1 <= int(sel) <= len(ports) else 0
+    save_config({"port": ports[idx]})
+    return ports[idx]
+
+
+def sync_board_agents(agents):
+    try:
+        cur = json.loads(http("GET", "/agents", timeout=2)).get("agents") or {}
+    except Exception:  # noqa: BLE001
+        return
+    need = [k for k in ("claude", "codex", "deepseek", "antigravity") if agents.get(k) and not cur.get(k)]
+    if not need:
+        return
+    names = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek", "antigravity": "Antigravity"}
+    label_list = "、".join(names[k] for k in need)
+    if ask(f"检测到本机装了 {label_list}，但在板子上当前是关闭的，是否启用？", True):
+        qs = "&".join(f"{k}=1" for k in need)
+        try:
+            http("POST", "/agents?" + qs, timeout=2)
+            ok(f"已启用板端伙伴：{label_list}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ---------------- 一键配置 ----------------
 def setup(a):
     out("Agent Buddy 一键配置" + ("（Windows）" if IS_WIN else "（macOS）" if IS_MAC else ""))
@@ -1334,26 +1541,37 @@ def setup(a):
 
     step(2, "注册 Claude Code / Codex / DeepSeek Harness / Antigravity 的 hooks（修改前自动备份）")
     hooks_ok = claude_hooks(True) & codex_hooks(True) & deepseek_hooks(True) & antigravity_hooks(True)
+    agents = detect_agents()
 
     step(3, "连接板子")
     if running_pid():
         stop(quiet=True)
         time.sleep(1)
-    port = find_port()
+    if getattr(a, "wifi", False):
+        info("已指定 --wifi：跳过 USB 检测")
+        port = None
+    else:
+        port = choose_port(getattr(a, "port", None))
+        if not port:
+            out("  请用 USB-C 数据线把板子连到电脑（等待 60 秒；纯 Wi-Fi 接入可按 Ctrl+C 后加 --wifi）…")
+            port = wait_port(60)
     if not port:
-        out("  请用 USB-C 数据线把板子连到电脑（等待 60 秒）…")
-        port = wait_port(60)
-    if not port:
-        bad("没找到板子，先跳过烧录；连上后运行 buddy flash")
+        if os.path.exists(DEVICE_FILE):
+            ok("检测到已有 Wi-Fi 配对信息（device.json）")
+        elif ask("没通过 USB 连上板子，是否用 Wi-Fi 验证码配对？", bool(getattr(a, "wifi", False))):
+            info("请先在板子上连好 2.4GHz Wi-Fi，进入 设置 → 连接 → 添加电脑")
+            subprocess.run([PY, "-c", "import sys, agent_bridge; sys.exit(agent_bridge.wifi_pair_cli())"], cwd=BRIDGE)
+        else:
+            bad(f"没找到板子，先跳过烧录；USB 连上后运行 {TOOL} flash，或无线运行 {TOOL} pair --wifi")
     else:
         ok(f"找到板子：{port}")
         fw = probe(port)
         man = fw_bundle() or {}
         want = a.flash
         if fw and str(fw).startswith("error:"):
-            bad(f"串口打不开（{fw[6:]}）：关掉占用它的程序（Arduino IDE 串口监视器等）")
-            fw = None
-        if want is None:
+            bad(f"串口打不开（{fw[6:]}）：关掉占用它的程序（Arduino IDE 串口监视器等），跳过固件检查")
+            want = False
+        elif want is None:
             if fw:
                 newer = ver_tuple(man.get("version")) > ver_tuple(fw)
                 info(f"板子上已经是 Agent Buddy 固件 {fw}" + (f"，有更新的 {man.get('version')}" if newer else "，跳过烧录"))
@@ -1365,7 +1583,7 @@ def setup(a):
             step("3b", "烧录固件")
             if not flash(port, erase=a.erase):
                 return 1
-            time.sleep(3)
+            wait_port(15)
 
     step(4, "开机自启")
     want = a.autostart if a.autostart is not None else ask("登录后自动运行 bridge？", True)
@@ -1374,7 +1592,7 @@ def setup(a):
     elif autostart_enabled():
         autostart(False)
     else:
-        info("不开机自启：需要时运行 buddy start")
+        info(f"不开机自启：需要时运行 {TOOL} start")
 
     step(5, "启动并自检")
     if not start():
@@ -1382,27 +1600,53 @@ def setup(a):
     st = None
     for _ in range(20):
         st = bridge_status()
-        if st and st.get("serial"):
+        if st and (st.get("link") in ("usb", "wifi") or st.get("serial")):
             break
         time.sleep(0.5)
-    if st and st.get("serial"):
-        ok("bridge 已连上板子")
+    if st and (st.get("link") in ("usb", "wifi") or st.get("serial")):
+        link_name = "Wi-Fi" if st.get("link") == "wifi" else "USB"
+        ok(f"bridge 已连上板子（{link_name}）")
+        sync_board_agents(agents)
         try:
-            http("POST", "/back")
-            ok("已发一条测试通知：屏幕上应该弹出「欢迎回来」")
+            http("POST", "/toast?title=" + urllib.parse.quote("Agent Buddy") + "&body=" + urllib.parse.quote("桥接已连接电脑"))
+            ok("已发一条测试通知：屏幕上应该弹出「桥接已连接电脑」")
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                http("POST", "/back")
+                ok("已发一条测试通知：屏幕上应该弹出「欢迎回来」")
+            except Exception:  # noqa: BLE001
+                pass
     else:
-        bad("bridge 没连上板子：检查 USB 线，或运行 buddy status 查看")
+        bad(f"bridge 没连上板子：检查 USB 线或 Wi-Fi 配对，运行 {TOOL} status 查看")
 
     if not hooks_ok:
-        bad("hooks 没注册成功（见第 2 步的提示）：改好配置文件后再运行一次 setup，否则屏幕收不到 Claude Code / Codex / DeepSeek / Antigravity 的状态")
+        bad("hooks 没注册成功（见第 2 步的提示）：改好配置文件后再运行一次 setup，否则屏幕收不到对应 Agent 的状态")
     out("\n完成。接下来：")
     out("  1. 重启已经打开的 Claude Code / Codex / dsh / Antigravity，让 hooks 生效（Codex 提示信任新 hook 时同意）")
-    out("  2. 在板子的设置页可以调声音、连 Wi-Fi、标定雷达座位；屏幕颜色或方向不对见 docs/使用手册.md「屏幕冷启动校准」")
-    out("  3. 可选：装 magpie（额度 / 用量 / 路由页的数据来源）")
-    tool = r"bridge\buddy" if IS_WIN else "bridge/buddy"
-    out(f"  常用命令：{tool} status | start | stop | logs | flash")
+    if not (st and st.get("link") == "wifi") and not os.path.exists(DEVICE_FILE):
+        out(f"  2. 要无线使用（拔掉 USB）：先运行 {TOOL} wifi <Wi-Fi名> <密码>（或在板子 设置 → 连接 里连 2.4GHz Wi-Fi）")
+    else:
+        out("  2. 在板子的设置页可调声音、显示和屏幕反色/翻转校准")
+    magpie_on = False
+    try:
+        urllib.request.urlopen("http://127.0.0.1:3425/v1/magpie/quotas/cards", timeout=1).read()
+        magpie_on = True
+    except Exception:  # noqa: BLE001
+        pass
+    notes = []
+    if agents["codex"] and not magpie_on:
+        notes.append("Codex 5 小时 / 7 天额度需运行 magpie")
+    if agents["antigravity"]:
+        _, agy_ok = agy_cli_info()
+        if not agy_ok:
+            notes.append("Antigravity 额度需安装 agy CLI（>= 1.5.22）")
+    if agents["deepseek"] and not magpie_on and not (os.environ.get("DEEPSEEK_API_KEY") or os.path.exists(os.path.join(STATE, "deepseek_key"))):
+        notes.append("未开 magpie 时，可设 DEEPSEEK_API_KEY 或写入 bridge/state/deepseek_key 查 DeepSeek 余额")
+    if notes:
+        out("  3. 可选补充：" + "；".join(notes))
+    else:
+        out("  3. 可选：装 magpie（查看排行 / 额度 / 用量 / 路由面板）")
+    out(f"  常用命令：{TOOL} status | wifi | screen | start | stop | logs | flash")
     return 0
 
 
@@ -1447,6 +1691,8 @@ def main():
     s.add_argument("--flash", dest="flash", action="store_true", default=None, help="一定烧录固件")
     s.add_argument("--no-flash", dest="flash", action="store_false", help="不烧录固件")
     s.add_argument("--erase", action="store_true", help="烧录前整片擦除（清空板子上的设置）")
+    s.add_argument("--port", help="指定 Espressif 串口（并记入配置）")
+    s.add_argument("--wifi", action="store_true", help="不插 USB，直接通过 Wi-Fi 接入")
     s.add_argument("--autostart", dest="autostart", action="store_true", default=None)
     s.add_argument("--no-autostart", dest="autostart", action="store_false")
     for name in ("start", "stop", "restart", "status", "build", "uninstall", "snap", "supervise"):
@@ -1462,6 +1708,13 @@ def main():
     ag = sub.add_parser("agents")
     ag.add_argument("agent", nargs="?", choices=["claude", "codex", "deepseek", "antigravity"])
     ag.add_argument("onoff", nargs="?", choices=["on", "off"])
+    wf = sub.add_parser("wifi", help="经 USB 为板子配置或忘记 Wi-Fi")
+    wf.add_argument("ssid", nargs="?", help="2.4GHz Wi-Fi 名称")
+    wf.add_argument("password", nargs="?", help="Wi-Fi 密码（留空可交互输入或连开放网络）")
+    wf.add_argument("--forget", action="store_true", help="断开并忘记已保存的 Wi-Fi")
+    sc = sub.add_parser("screen", help="校准屏幕反色与旋转方向")
+    sc.add_argument("--inv", type=int, choices=[0, 1], help="反色：1 开启，0 关闭")
+    sc.add_argument("--rot", type=int, choices=[0, 1, 2, 3], help="扫描方向 0..3（默认 2）")
     fl = sub.add_parser("flash")
     fl.add_argument("--build", action="store_true", help="先用 arduino-cli 编译当前代码")
     fl.add_argument("--erase", action="store_true", help="先整片擦除（清空板子上的设置、Wi-Fi）")
@@ -1470,6 +1723,7 @@ def main():
     rc.add_argument("seconds", nargs="?", type=float, default=15)
     pr = sub.add_parser("pair")
     pr.add_argument("--wifi", action="store_true", help="不插 USB，用屏幕验证码配对")
+    pr.add_argument("--ip", help="跳过局域网广播，直连板子 IP")
     gm = sub.add_parser("gamma")
     gm.add_argument("value", nargs="?", type=float, default=1.6)
     a = p.parse_args()
@@ -1500,7 +1754,7 @@ def main():
         return 0 if claude_hooks(on) & codex_hooks(on) & deepseek_hooks(on) & antigravity_hooks(on) else 1
     if a.cmd == "agents":
         if a.agent and not a.onoff:
-            bad("用法：buddy agents [claude|codex|deepseek|antigravity on|off]")
+            bad(f"用法：{TOOL} agents [claude|codex|deepseek|antigravity on|off]")
             return 1
         try:
             path = "/agents" if not a.agent else f"/agents?{a.agent}={1 if a.onoff == 'on' else 0}"
@@ -1510,6 +1764,38 @@ def main():
             return 1
         names = {"claude": "Claude", "codex": "Codex", "deepseek": "DeepSeek", "antigravity": "Antigravity"}
         out(" · ".join(f"{names[k]}：{'开' if r['agents'][k] else '关'}" for k in names if k in r["agents"]))
+        return 0
+    if a.cmd == "wifi":
+        if not a.forget and not a.ssid:
+            bad(f"用法：{TOOL} wifi <SSID> [密码] 或 {TOOL} wifi --forget")
+            return 1
+        pw = a.password
+        if not a.forget and pw is None and sys.stdin.isatty():
+            pw = getpass.getpass("  ? 输入 Wi-Fi 密码（开放网络直接回车）：")
+        try:
+            body = {"forget": 1} if a.forget else {"ssid": a.ssid, "pass": pw or ""}
+            if not a.forget:
+                info(f"正在让板子连接 2.4GHz Wi-Fi「{a.ssid}」（最多 18 秒）…")
+            res = json.loads(http("POST", "/wifi", body=body, timeout=22))
+        except Exception as e:  # noqa: BLE001
+            bad(f"配置 Wi-Fi 失败：{e}")
+            return 1
+        if res.get("ok"):
+            ok("板子已忘记 Wi-Fi" if a.forget else f"Wi-Fi 已连接：{res.get('ssid')}（{res.get('ip')}）")
+            return 0
+        bad(res.get("error") or "Wi-Fi 配置失败")
+        return 1
+    if a.cmd == "screen":
+        qs = [f"{k}={v}" for k, v in (("inv", a.inv), ("rot", a.rot)) if v is not None]
+        if not qs:
+            bad(f"用法：{TOOL} screen [--inv 0|1] [--rot 0..3]")
+            return 1
+        try:
+            http("POST", "/ui?" + "&".join(qs))
+            ok("已发送屏幕校准：" + " ".join(qs))
+        except Exception as e:  # noqa: BLE001
+            bad(f"发送失败：{e}")
+            return 1
         return 0
     if a.cmd == "flash":
         return 0 if flash(a.port, a.build, a.erase) else 1
@@ -1531,9 +1817,9 @@ def main():
         return 0
     if a.cmd == "pair":
         if not a.wifi:
-            info("插着 USB 启动 bridge 时会自动配对；没有 USB 时用 buddy pair --wifi")
+            info(f"插着 USB 启动 bridge 时会自动配对；没有 USB 时用 {TOOL} pair --wifi")
             return 0
-        r = subprocess.run([PY, "-c", "import sys, agent_bridge; sys.exit(agent_bridge.wifi_pair_cli())"], cwd=BRIDGE).returncode
+        r = subprocess.run([PY, "-c", "import sys, agent_bridge; sys.exit(agent_bridge.wifi_pair_cli(sys.argv[1] or None))", a.ip or ""], cwd=BRIDGE).returncode
         if r == 0 and running_pid():  # 换了密钥：重启 bridge 让它读新的 device.json
             stop(quiet=True)
             start()

@@ -63,7 +63,7 @@ struct Pose {
 
 
 // ---------- 屏幕 ----------
-enum Screen { SCR_HOME, SCR_BUDDY, SCR_MAGPIE, SCR_SET, SCR_KEYB, SCR_RADAR };  // SCR_SET：设置页（含 Wi-Fi）
+enum Screen { SCR_HOME, SCR_BUDDY, SCR_MAGPIE, SCR_SET, SCR_KEYB };  // SCR_SET：设置页（含 Wi-Fi）
 Screen screen = SCR_HOME;
 
 // ---------- 状态 ----------
@@ -218,7 +218,7 @@ void handleLine(const String &line) {
       agyQuota[i] = {q["h5"] | -1.0f, q["d7"] | -1.0f, q["h5r"] | 0U, q["d7r"] | 0U};
     }
     uint32_t started = doc["started"] | 0U;
-    agyTurnStart = started ? millis() - (hostNow - started) * 1000 : 0;
+    agyTurnStart = started && hostNow >= started ? millis() - (hostNow - started) * 1000 : 0;
     doneSeqSet(3, doc["dn"] | -1L, doc["bi"] | (uint32_t)0);
     agExtraFrom(3, doc.as<JsonVariantConst>());
   } else if (!strcmp(t, "dsusage")) {  // DeepSeek 账户余额（magpie 或 API Key）
@@ -264,13 +264,19 @@ void handleLine(const String &line) {
     if (!lineFromNet) netPair(doc);
   } else if (!strcmp(t, "net")) {  // 电脑的最新地址（也只认串口）
     if (!lineFromNet) netSetDial(doc);
+  } else if (!strcmp(t, "wifi")) {  // 经 USB 配置 Wi-Fi（只认串口）
+    if (!lineFromNet) wifiApplyJson(doc);
+  } else if (!strcmp(t, "toast")) {
+    customToastTitle = String(doc["title"] | "");
+    customToastBody = String(doc["body"] | "");
+    customToastUntil = millis() + constrain((int)(doc["ms"] | 6000), 1000, 15000);
   } else if (!strcmp(t, "ui")) {  // 切换页面：{"t":"ui","screen":2,"tab":1,"period":0}
     if (doc["agent"].is<int>()) {  // Buddy 页：0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity；关掉的 Agent 不能选
       int a = constrain((int)doc["agent"], 0, AG_N - 1);
       buddyAgent = agOn(a) ? a : agFirstEnabled();
     }
     if (doc["set"].is<int>()) setSec = constrain((int)doc["set"], 0, 6);  // 设置页分区（5 是旧的「电脑」，drawSettings 里换成 1「连接」；6 伙伴）
-    if (doc["screen"].is<int>()) setScreen((Screen)constrain((int)doc["screen"], 0, 5));
+    if (doc["screen"].is<int>()) setScreen((Screen)constrain((int)doc["screen"], 0, 4));
     if (doc["agyTap"].is<int>() && screen == SCR_BUDDY && buddyAgent == 3) agyCardTap(doc["agyTap"]);
     if (doc["tab"].is<int>()) magTab = constrain((int)doc["tab"], 0, 3);
     if (doc["period"].is<int>()) muPeriod = constrain((int)doc["period"], 0, 3);
@@ -287,17 +293,13 @@ void handleLine(const String &line) {
     if (doc["scan"].is<int>()) hwScan();
     if ((doc["poweroff"] | 0) == 1) powerOff();  // 调试：关机（同 设置 → 关机）
     if (doc["offask"].is<int>()) offAsk = (int)doc["offask"] == 1;  // 截图：打开 / 关上关机确认框
-    if (doc["radar"].is<int>()) radarLog = (int)doc["radar"] == 1;  // 雷达调试：串口报目标
-    if (doc["rmode"].is<int>()) radarMultiTarget();
-    if (doc["seatcal"].is<int>()) { if ((int)doc["seatcal"]) seatCalibStart(); else seatCalibClear(); }  // 标定 / 清除座位  // 重新设成多目标模式并查询
     if (doc["mic"].is<int>()) micBar = (int)doc["mic"] == 1;  // 麦克风调试：串口报音量
     if (doc["vol"].is<int>() && !doc["beep"].is<int>()) spkSetVolume(doc["vol"]);  // 喇叭音量 0~100
     settingsFromJson(doc);
-    if (doc["react"].is<int>() || doc["standby"].is<int>() || doc["rdemo"].is<int>() || doc["cmode"].is<int>()) {  // 调试：强制显示 15 秒
+    if (doc["react"].is<int>() || doc["standby"].is<int>() || doc["cmode"].is<int>()) {  // 调试：强制显示 15 秒
       dbgReact = doc["react"] | 0;
       dbgMode = doc["cmode"] | -1;
       dbgStandby = (doc["standby"] | 0) == 1;
-      dbgRadarDemo = (doc["rdemo"] | 0) == 1;
       dbgUntil = millis() + 15000;
     }  // 声音开关：voice / sfx / mute / dsec（bridge 的 /audio）
     if (doc["beep"].is<int>()) {  // 喇叭测试；引脚可临时覆盖
@@ -335,6 +337,11 @@ void handleLine(const String &line) {
     backDs = doc["s"] | 0;
     backAgy = doc["g"] | 0;
     backWait = doc["w"] | 0;
+    if (screen != SCR_HOME) {
+      customToastTitle = "Agent Buddy";
+      customToastBody = "桥接已连接";
+      customToastUntil = millis() + 6000;
+    }
   } else if (magpieHandle(t, doc)) {
     // magpie 面板数据，见 ui_magpie.ino
   } else if (!strcmp(t, "qref")) {  // bridge 刷新完额度（新数字已经先发过来了）
@@ -754,7 +761,7 @@ void persistTick(uint32_t now) {
   static int savedScreen = -1, savedTab = -1;
   static int lastScreen = -1, lastTab = -1;
   static uint32_t since = 0;
-  int sc = screen <= SCR_MAGPIE ? (int)screen : lastScreen;  // 设置 / 键盘 / 雷达页不作为开机页
+  int sc = screen <= SCR_MAGPIE ? (int)screen : lastScreen;  // 设置 / 键盘页不作为开机页
   if (sc != lastScreen || magTab != lastTab) { lastScreen = sc; lastTab = magTab; since = now; return; }
   if (now - since < 5000) return;
   if (savedScreen < 0) { savedScreen = prefs.getUChar("screen", 0); savedTab = prefs.getUChar("mtab", 1); }
@@ -819,15 +826,13 @@ void onTap(int x, int y, uint32_t now) {
     settingsTap(x, y);
   } else if (screen == SCR_KEYB) {
     keyboardTap(x, y, now);
-  } else if (screen == SCR_RADAR) {
-    radarTap(x, y);
   } else {
     magpieTap(x, y);
   }
 }
 
-// ---------- 左右滑动换页：首页 → 启用的 Agent 页 → magpie → 雷达 ----------
-int pageCount() { return agEnabledN() + 3; }  // 首页 + Agent 页 + magpie + 雷达
+// ---------- 左右滑动换页：首页 → 启用的 Agent 页 → magpie ----------
+int pageCount() { return agEnabledN() + 2; }  // 首页 + Agent 页 + magpie
 
 int pageIndex() {
   int n = agEnabledN();
@@ -835,7 +840,6 @@ int pageIndex() {
     case SCR_HOME: return 0;
     case SCR_BUDDY: return 1 + agPos(buddyAgent);
     case SCR_MAGPIE: return 1 + n;
-    case SCR_RADAR: return 2 + n;
     default: return -1;  // 设置页、键盘不参与
   }
 }
@@ -849,7 +853,7 @@ bool pageSwipe(int dir, uint32_t now) {
   if (j == i) return true;
   if (j == 0) setScreen(SCR_HOME);
   else if (j <= n) { buddyAgent = agEnabledAt(j - 1); setScreen(SCR_BUDDY); }
-  else setScreen(j == n + 1 ? SCR_MAGPIE : SCR_RADAR);
+  else setScreen(SCR_MAGPIE);
   return true;
 }
 
@@ -941,7 +945,6 @@ void setup() {
   netInit();   // Wi-Fi 链路：配对过就去连电脑上的 bridge
   audioInit();  // 喇叭：常驻音频任务
   micStart();   // 麦克风：常开
-  radarInit();  // 毫米波雷达（P1），给 Clawd 的声音反应用
   batInit();    // 锂电池电压（GPIO5）
   batLifeLoad();  // 上次续航
 
@@ -1078,9 +1081,6 @@ void loop() {
   settingsTick(now);
   talkTick(now);
   voiceGateTick();
-  radarTick();
-  presenceTick(now);
-  seatCalibTick(now);
   toastTick(now);
   persistTick(now);
   typingTick(now);
@@ -1115,7 +1115,6 @@ void loop() {
     case SCR_MAGPIE: drawMagpie(now); break;
     case SCR_SET: drawSettings(now); break;
     case SCR_KEYB: drawKeyboardPx(now); break;
-    case SCR_RADAR: drawRadarPx(now); break;
   }
   if (screen != SCR_HOME || !standbyOn(now)) drawToast(now);  // 全局提醒条（ui_toast.ino）
   drawPageDots(now);

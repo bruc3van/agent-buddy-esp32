@@ -1,5 +1,5 @@
-// 全局通知：等你确认、完成、出错、有人靠近，在任何页面右上角滑出一张通知卡片，点一下跳到对应页面。
-// 同时只显示最要紧的一条：等你确认 > 有人靠近 > 出错 > 完成。已经在对应页面上时不重复弹。
+// 全局通知：等你确认、完成、出错，在任何页面右上角滑出一张通知卡片，点一下跳到对应页面。
+// 同时只显示最要紧的一条：等你确认 > 出错 > 完成。已经在对应页面上时不重复弹。
 
 const char *const IC_CHECK[8] = {"........", ".......1", "......11", ".....11.", "1...11..", "11.11...", ".111....", "..1....."};
 const char *const IC_CROSS[8] = {"11....11", "111..111", ".111111.", "..1111..", "..1111..", ".111111.", "111..111", "11....11"};
@@ -56,8 +56,8 @@ void doneSeqSet(int a, long n, uint32_t bi) {
   doneSeq[a] = n;
 }
 int16_t toastX = 0, toastW = 0;
-const int TOAST_RADAR = 9;
-int toastTarget = -1;  // 点提示条去哪：0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity / TOAST_RADAR 雷达
+const int TOAST_HOME = 10;
+int toastTarget = -1;  // 点提示条去哪：0 Claude / 1 Codex / 2 DeepSeek / 3 Antigravity / TOAST_HOME 首页
 
 // 记下完成 / 出错的时刻（显示 4 秒 / 6 秒）
 void toastTick(uint32_t now) {
@@ -84,18 +84,18 @@ uint32_t ntShownAt = 0;
 void drawToast(uint32_t now) {
   toastW = 0;
   toastTarget = -1;
-  int kind = -1, agent = 0;  // 0 等你确认 / 1 有人靠近 / 2 出错 / 3 完成
+  int kind = -1, agent = 0;  // 0 等你确认 / 2 出错 / 3 完成 / 4 自定义通知
   uint32_t endAt = 0;        // 会自己消失的通知：什么时候开始滑出
   bool onBuddy = screen == SCR_BUDDY;
   for (int a = 0; a < AG_N && kind < 0; a++) {
     int m = agMode(a);
     if (agOn(a) && m == M_WAITING && !(onBuddy && buddyAgent == a)) { kind = 0; agent = a; }
   }
-  if (kind < 0 && privacyOn && screen != SCR_RADAR) kind = 1;
   for (int a = 0; a < AG_N && kind < 0; a++)
     if (agOn(a) && toastErrAt[a] && now - toastErrAt[a] < 6000 && !(onBuddy && buddyAgent == a)) { kind = 2; agent = a; endAt = toastErrAt[a] + 6000; }
   for (int a = 0; a < AG_N && kind < 0; a++)
     if (agOn(a) && toastDoneAt[a] && now - toastDoneAt[a] < 4000 && !(onBuddy && buddyAgent == a)) { kind = 3; agent = a; endAt = toastDoneAt[a] + 4000; }
+  if (kind < 0 && customToastUntil > now) { kind = 4; endAt = customToastUntil; }
   if (kind < 0) { ntKey = ""; return; }
 
   String key = String(kind) + agent;
@@ -108,23 +108,25 @@ void drawToast(uint32_t now) {
 
   String title, body;
   uint16_t tile;
-  if (kind == 1) {
-    title = "雷达";
-    body = "有人靠近 · " + behindWhere();
-    tile = C_YELLOW;
-    toastTarget = TOAST_RADAR;
+  if (kind == 4) {
+    title = customToastTitle.length() ? customToastTitle : String("Agent Buddy");
+    body = customToastBody;
+    tile = P_GREEN;
+    toastTarget = TOAST_HOME;
   } else {
     title = agTitle(agent);
     body = kind == 0 ? "需要你确认，点这里查看" : (kind == 2 ? "运行出错" : "完成了任务");
     tile = agColor(agent);
     toastTarget = agent;
   }
-  // 卡片：等你确认 / 有人靠近用来源色描边，表示「还在等你」
-  pxPanel(x, y, NT_W, NT_H, P_PANEL, kind <= 1 ? tile : P_EDGE, true);
+  // 卡片：等你确认用来源色描边，表示「还在等你」
+  pxPanel(x, y, NT_W, NT_H, P_PANEL, kind == 0 ? tile : P_EDGE, true);
   // 图标：同 Buddy 页状态卡——深色底块上画来源色图标（亮色底配白图标太糊）
   pxPanel(x + 9, y + 9, 32, 32, P_BG, P_BG, false);
-  if (kind == 1) {
-    drawBehindIcon(x + 9, y + 9, 2, tile, (now / 500) % 2 ? mix565(tile, P_BG, 110) : tile);  // 背后那个人一闪一闪
+  if (kind == 4) {
+    for (int r = 0; r < 8; r++)
+      for (int c = 0; c < 8; c++)
+        if (IC_CHECK[r][c] == '1') gfx->fillRect(x + 13 + c * 3, y + 13 + r * 3, 3, 3, P_GREEN);
   } else {
     drawIcon8(agIcon8(agent), x + 13, y + 13, 3, agHi(agent));  // 高亮色：深底上 Codex 的蓝太暗
     // 角标：完成 ✓ / 出错 × / 等你确认 小手，画在图标右下角；亮色底 + 深色图形，外面一圈卡片底色和图标隔开
@@ -149,8 +151,10 @@ void drawToast(uint32_t now) {
 // 点到提示条：跳到对应页面；返回 true 表示这次点击被提示条用掉了
 bool toastTap(int x, int y) {
   if (!toastW || y < NT_Y || y > NT_Y + NT_H || x < toastX || x > toastX + toastW || toastTarget < 0) return false;
-  if (toastTarget == TOAST_RADAR) setScreen(SCR_RADAR);
-  else {
+  if (toastTarget == TOAST_HOME) {
+    customToastUntil = 0;
+    setScreen(SCR_HOME);
+  } else {
     buddyAgent = toastTarget;
     setScreen(SCR_BUDDY);
   }

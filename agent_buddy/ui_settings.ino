@@ -1,5 +1,5 @@
 // 设置页：参考 macOS「系统设置」——左侧分区栏，右侧分组列表（可上下滑动）
-// 分区：连接（电脑 + Wi-Fi）/ 声音 / 显示 / 雷达 / 关于。设置存 NVS；声音相关的经串口 "CFG {...}" 同步给 bridge
+// 分区：连接（电脑 + Wi-Fi）/ 伙伴 / 声音 / 显示 / 关于。设置存 NVS；声音相关的经串口 "CFG {...}" 同步给 bridge
 // 点击用「命中表」：每帧画控件时登记位置，点按时倒序查找（后画的在上层）
 
 const int SET_SB = 96;               // 左侧分区栏宽度（分区名都是两个字，窄一点给右边留地方）
@@ -10,12 +10,12 @@ const int SET_ROW = 34;              // 普通行高
 // 命中 id
 enum {
   H_NONE, H_HOME, H_SEC0,  // H_SEC0..+3：分区
-  H_VOL = 10, H_MUTE, H_SFX, H_VOICE, H_DSEC0, H_MREACT = 20, H_MMUTE, H_GREET, H_RSEAT, H_PRIV, H_ROPEN,
+  H_VOL = 10, H_MUTE, H_SFX, H_VOICE, H_DSEC0, H_MREACT = 20, H_MMUTE, H_GREET,
   H_SLEEP0 = 26,  // 26~29：熄屏时长
-  H_BRIGHT = 30, H_NIGHT = 32, H_ACCT = 33, H_DIAG = 34, H_POWEROFF = 35, H_CLOCK = 36, H_MICPAUSE, H_SEATCAL, H_SEATCLR,  // id 都要小于 H_WSCAN
+  H_BRIGHT = 30, H_NIGHT = 32, H_ACCT = 33, H_DIAG = 34, H_POWEROFF = 35, H_CLOCK = 36, H_MICPAUSE, H_PINV = 40, H_PROT = 41,  // id 都要小于 H_WSCAN
   H_OFFNO = 200, H_OFFYES,  // 关机确认框（命中表最后登记，盖住下面所有控件）
-  H_WSCAN = 40, H_WFORGET, H_AG0 = 42,  // H_AG0..H_AG0+3：Agent 开关（42~45，空出 41 给 Wi-Fi 的「忘记」）
-  H_WNET = 50,  // H_WNET + i：第 i 个网络
+  H_WSCAN = 50, H_WFORGET, H_AG0 = 52,  // H_AG0..H_AG0+3：Agent 开关（52~55）
+  H_WNET = 60,  // H_WNET + i：第 i 个网络
   H_PCADD = 100, H_PCALLOW, H_PCDENY, H_PCPREF, H_PCDEL, H_PC0 = 110,  // 电脑：H_PC0 + i 是第 i 台
 };
 
@@ -59,15 +59,10 @@ void settingsLoad() {
   cfgGreet = prefs.getBool("greet", true);
   cfgClock = prefs.getBool("clock", true);
   cfgShowAcct = prefs.getBool("acct", false);
-  cfgRadarSeat = prefs.getBool("rseat", true);
-  cfgPrivacy = prefs.getBool("priv", true);
   cfgSleepMin = prefs.getUChar("sleepm", 15);
   cfgMicPause = prefs.getBool("micpause", true);
   cfgNightDim = prefs.getBool("night", true);
-  seatCal = prefs.getBool("seatcal", false);
-  seatCalX = prefs.getShort("seatx", 0);
-  seatCalY = prefs.getShort("seaty", 800);
-  int m = prefs.getUChar("agents", 0x07) & AG_ALL;
+  int m = prefs.getUChar("agents", AG_ALL) & AG_ALL;
   for (int i = 0; i < AG_N; i++) cfgAgOn[i] = (m & (1 << i)) != 0;
   agNormalize();
 }
@@ -83,8 +78,6 @@ void settingsSave() {
   prefs.putBool("greet", cfgGreet);
   prefs.putBool("clock", cfgClock);
   prefs.putBool("acct", cfgShowAcct);
-  prefs.putBool("rseat", cfgRadarSeat);
-  prefs.putBool("priv", cfgPrivacy);
   prefs.putUChar("sleepm", cfgSleepMin);
   prefs.putBool("micpause", cfgMicPause);
   prefs.putBool("night", cfgNightDim);
@@ -280,6 +273,13 @@ int drawDisplayPane(int y) {
   ry = setToggleRow("离开时显示时钟", cfgClock, ry, H_CLOCK, true);
   ry = setToggleRow("显示完整账号（邮箱）", cfgShowAcct, ry, H_ACCT, false);
   y = ry + 10;
+
+  y = setGroupHead("校准", y);
+  setGroup(y, 2);
+  ry = y + 2;
+  ry = setToggleRow("屏幕反色校准", panelInv, ry, H_PINV, true);
+  ry = setToggleRow("画面翻转 180°", panelRot == 2, ry, H_PROT, false);
+  y = ry + 10;
   return y + 8 - y0;
 }
 
@@ -303,14 +303,6 @@ int setInfoRow(const String &k, const String &v, int y, bool first) {
 }
 
 bool setDiagOpen = false;  // 关于 → 诊断：默认收起
-
-// 雷达每秒收到几帧（诊断用）
-int radarFps() {
-  static uint32_t fAt = 0, fN = 0;
-  static int fps = 0;
-  if (millis() - fAt > 1000) { fps = radarFrames - fN; fN = radarFrames; fAt = millis(); }
-  return fps;
-}
 
 int drawAboutPane(int y) {
   int y0 = y;
@@ -349,7 +341,7 @@ int drawAboutPane(int y) {
   }
   // 诊断：调试才看的信息，默认收起
   y = setGroupHead("诊断", y);
-  pxPanel(SET_PX, y, SET_PW, SET_ROW + 4 + (setDiagOpen ? 6 * 30 + 2 * SET_ROW : 0), P_PANEL, P_EDGE, true);
+  pxPanel(SET_PX, y, SET_PW, SET_ROW + 4 + (setDiagOpen ? 3 * 30 + 2 * SET_ROW : 0), P_PANEL, P_EDGE, true);
   ry = y + 2;
   pxText("诊断信息", SET_PX + 14, ry + 22, P_TEXT, 1);
   String fold = setDiagOpen ? "收起" : "展开";
@@ -361,10 +353,6 @@ int drawAboutPane(int y) {
     ry = setInfoRow("芯片", "ESP32-S3 · " + String(ESP.getCpuFreqMHz()) + " MHz", ry, true);
     ry = setInfoRow("可用内存", String(ESP.getFreeHeap() / 1024) + " KB · PSRAM " + String(ESP.getFreePsram() / 1024) + " KB", ry, false);
     ry = setInfoRow("已运行", fmtDuration(millis() / 1000), ry, false);
-    ry = setInfoRow("雷达", radarFresh() ? String(radarFps()) + " 帧/秒" : String("未连接（P1）"), ry, false);
-    // LD2450 本身的能力（手册）：最远 6 米、左右各 60°、同时最多 3 人；你正后方被你身体挡住，看不到
-    ry = setInfoRow("雷达范围", "6 米 · 左右各 60° · 最多 3 人", ry, false);
-    ry = setInfoRow("雷达盲区", "你正后方（被你挡住）", ry, false);
     ry = drawMicDiag(ry);
   }
   y = ry + 10;
@@ -446,7 +434,7 @@ int drawPcPane(int y, uint32_t now) {
     pxText("等电脑连接 · " + String(left / 60) + ":" + (left % 60 < 10 ? "0" : "") + String(left % 60), SET_PX + 14, ry + 22, P_TEXT, 1);
     pxText("取消", SET_PX + SET_PW - 14 - pxW("取消", 1), ry + 22, P_ACCENT, 1);
     setHit(SET_PX, ry, SET_PW, SET_ROW, H_PCADD);
-    y = setFootnote("在电脑上运行 buddy pair --wifi", ry + SET_ROW);
+    y = setFootnote("在电脑上运行 bridge/buddy pair --wifi", ry + SET_ROW);
   } else {
     pxText("添加电脑（屏幕验证码）", SET_PX + 14, ry + 22, P_TEXT, 1);
     pxText(">", SET_PX + SET_PW - 22, ry + 22, P_DIM, 1);
@@ -458,81 +446,21 @@ int drawPcPane(int y, uint32_t now) {
 }
 
 // ---------- 分区栏 ----------
-// 8×8 图标（放大 2 倍画在彩色方块上）
-// ---------- 雷达 ----------
-int drawRadarPane(int y) {
-  int y0 = y;
-  y = setGroupHead("检测", y);
-  setGroup(y, 2);
-  int ry = y + 2;
-  ry = setToggleRow("用雷达判断在不在座位", cfgRadarSeat, ry, H_RSEAT, true);
-  ry = setToggleRow("有人靠近时提醒", cfgPrivacy, ry, H_PRIV, false);
-  y = ry + 10;
-
-  // 座位：标定你正常坐着的位置（屏幕摆在旁边、雷达转过去时，座位就不在雷达正前方了）
-  y = setGroupHead("座位", y);
-  setGroup(y, 1);
-  ry = y + 2;
-  String st;
-  uint16_t sc = P_TEXT;
-  if (calibUntil) {
-    st = calibMsg + " " + String((calibUntil - millis()) / 1000 + 1) + " 秒";
-    sc = C_YELLOW;
-  } else if (seatCal) {
-    int a = (int)(atan2f(seatCalX, max(1, seatCalY)) * 180 / PI);
-    st = String(sqrtf((float)seatCalX * seatCalX + (float)seatCalY * seatCalY) / 1000.0f, 2) + " 米 · " +
-         (abs(a) < 5 ? String("正前方") : String(a > 0 ? "偏右 " : "偏左 ") + abs(a) + "°");
-    sc = P_GREEN;
-  } else {
-    st = calibMsg.length() ? calibMsg : String("未标定");
-    sc = P_DIM;
-  }
-  pxMarquee(st, SET_PX + 14, ry + 22, sc, 1, 150);
-  int bx = SET_PX + SET_PW - 12 - 76;
-  pxPanel(bx, ry + 5, 76, 24, calibUntil ? P_EDGE : P_ACCENT, calibUntil ? P_EDGE : P_ACCENT, false);
-  pxText("标定", bx + 38 - pxW("标定", 1) / 2, ry + 22, P_BG, 1);
-  setHit(bx - 4, ry, 84, SET_ROW, H_SEATCAL);
-  if (seatCal && !calibUntil) {
-    int cx = bx - 8 - 52;
-    pxPanel(cx, ry + 5, 52, 24, P_PANEL, P_EDGE, false);
-    pxText("清除", cx + 26 - pxW("清除", 1) / 2, ry + 22, P_DIM, 1);
-    setHit(cx - 4, ry, 58, SET_ROW, H_SEATCLR);
-  }
-  ry += SET_ROW;
-  y = ry + 10;
-
-  y = setGroupHead("状态", y + 4);
-  pxPanel(SET_PX, y, SET_PW, 3 * 30 + 4 + SET_ROW, P_PANEL, P_EDGE, true);
-  ry = y + 2;
-  ry = setInfoRow("雷达", radarFresh() ? String("已连接") : String("未连接（P1）"), ry, true);  // 帧率、量程在 关于 → 诊断
-  ry = setInfoRow("现在", radarFresh() ? String(radarCount()) + " 人" + (radarSeatPresent() ? " · 你在座位上" : " · 座位没人") : String("—"), ry, false);
-  ry = setInfoRow("靠近", privacyOn ? (ghostOn ? String("有人 · 在你身后") : String("有人")) : String("没人"), ry, false);
-  pxDots(SET_PX + 10, SET_PX + SET_PW - 10, ry, P_GRID);
-  pxText("打开雷达页", SET_PX + 14, ry + 22, P_ACCENT, 1);
-  pxText(">", SET_PX + SET_PW - 22, ry + 22, P_DIM, 1);
-  setHit(SET_PX, ry, SET_PW, SET_ROW, H_ROPEN);
-  ry += SET_ROW;
-  return ry + 10 - y0;
-}
-
 const char *const SEC_GLYPH[7][8] = {
   {"...1..1.", "..11...1", "1111.1.1", "1111.1.1", "1111.1.1", "1111.1.1", "..11...1", "...1..1."},  // 喇叭
   {"..1111..", ".1....1.", "1..11..1", ".1....1.", "..1..1..", "........", "...11...", "...11..."},  // 连接：Wi-Fi
   {"1..1..1.", ".1...1..", "..111...", "1.111.1.", "..111...", ".1...1..", "1..1..1.", "........"},  // 太阳
-  {"", "", "", "", "", "", "", ""},                                                                  // 雷达用 16px 图标
+  {"", "", "", "", "", "", "", ""},
   {"...11...", "...11...", "........", "..111...", "...11...", "...11...", "...11...", "..1111.."},  // i
   {"", "", "", "", "", "", "", ""},                                                                  // 5 是旧的「电脑」，打开时改跳「连接」
   {"..1111..", ".1....1.", "1.1..1.1", "1......1", "1.1111.1", ".1....1.", "..1111..", "...11..."},  // 伙伴：小机器人
 };
-const char *SEC_NAME[7] = {"声音", "连接", "显示", "雷达", "关于", "连接", "伙伴"};
-const int SEC_N = 6, SEC_ORDER[6] = {1, 6, 0, 2, 3, 4};  // 分区栏里的顺序：连接不上时其它设置都没用，「连接」排第一
+const char *SEC_NAME[7] = {"声音", "连接", "显示", "连接", "关于", "连接", "伙伴"};
+const int SEC_N = 5, SEC_ORDER[5] = {1, 6, 0, 2, 4};  // 分区栏里的顺序：连接不上时其它设置都没用，「连接」排第一
 
 // 分区图标：16×16 单色（同 magpie 页签，不再用 macOS 的彩色底块）；bg 是图标下面的底色
 void drawSecIcon(int i, int x, int y, uint16_t c, uint16_t bg) {
-  if (i == 3) {
-    drawRadarIcon(x, y, 1, c, c, c, bg);
-    return;
-  }
+  (void)bg;
   for (int r = 0; r < 8; r++)
     for (int k = 0; k < 8; k++)
       if (SEC_GLYPH[i][r][k] == '1') gfx->fillRect(x + k * 2, y + r * 2, 2, 2, c);
@@ -621,14 +549,13 @@ void drawGearBadge(int x, int y) {  // 线框齿轮，11×11 格、每格 2px，
 void drawSettings(uint32_t now) {
   gfx->fillScreen(P_BG);
   setHitN = 0;
-  if (setSec == 5) setSec = 1;  // 旧编号「电脑」：并进了「连接」
+  if (setSec == 3 || setSec == 5) setSec = 1;  // 旧编号「雷达 / 电脑」：并进 / 跳到「连接」
   int y = SET_TOP + 6 - setScroll[setSec];
   int h = 0;
   switch (setSec) {
     case 0: h = drawSoundPane(y); break;
     case 1: h = drawPcPane(y, now); h += drawWifiPane(y + h, now); break;  // 连接：先电脑，再 Wi-Fi
     case 2: h = drawDisplayPane(y); break;
-    case 3: h = drawRadarPane(y); break;
     case 6: h = drawAgentPane(y); break;
     default: h = drawAboutPane(y); break;
   }
@@ -644,7 +571,7 @@ void drawSettings(uint32_t now) {
 
 // 调试 / 截图：{"t":"ui","sy":120} 把当前分区滚到 120px，{"t":"ui","diag":1} 展开诊断
 void settingsDebug(int sy, int diag) {
-  if (sy >= 0) setScroll[setSec == 5 ? 1 : setSec] = sy;
+  if (sy >= 0) setScroll[(setSec == 3 || setSec == 5) ? 1 : setSec] = sy;
   if (diag >= 0) setDiagOpen = diag == 1;
 }
 
@@ -741,18 +668,6 @@ void settingsTap(int x, int y) {
   } else if (id == H_MICPAUSE) {
     cfgMicPause = !cfgMicPause;
     settingsSave();
-  } else if (id == H_RSEAT) {
-    cfgRadarSeat = !cfgRadarSeat;
-    settingsSave();
-  } else if (id == H_PRIV) {
-    cfgPrivacy = !cfgPrivacy;
-    settingsSave();
-  } else if (id == H_SEATCAL) {
-    if (!calibUntil) seatCalibStart();
-  } else if (id == H_SEATCLR) {
-    seatCalibClear();
-  } else if (id == H_ROPEN) {
-    setScreen(SCR_RADAR);
   } else if (id == H_MMUTE) {
     cfgMeetMute = !cfgMeetMute;
     settingsSave();
@@ -771,5 +686,13 @@ void settingsTap(int x, int y) {
     cfgShowAcct = !cfgShowAcct;
     mrListDirty = true;  // 路由列表是缓存图，账号打不打码要重画
     settingsSave();
+  } else if (id == H_PINV) {
+    panelInv = !panelInv;
+    prefs.putBool("pinv", panelInv);
+    fixPanel();
+  } else if (id == H_PROT) {
+    panelRot = (panelRot == 2) ? 0 : 2;
+    prefs.putUChar("prot", panelRot);
+    fixPanel();
   }
 }

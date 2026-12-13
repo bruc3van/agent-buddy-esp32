@@ -9,7 +9,7 @@ volatile uint32_t micStartleAt = 0, micLastSoundMs = 0, micLastOnsetMs = 0, micO
 volatile uint32_t micOnsets[8] = {0};  // 最近 8 个节拍点的时间
 
 // ---------- 设置（ui_settings.ino，存 NVS；声音相关的会经串口 "CFG {...}" 同步给 bridge）----------
-#define FW_VERSION "v4.6.2"
+#define FW_VERSION "v4.6.3"
 bool cfgSfx = true;       // 提示音
 bool cfgVoice = false;    // 语音播报（默认关：只响提示音 + 屏幕文字）
 bool spkMute = false;     // 静音（音量保留）
@@ -23,12 +23,15 @@ uint32_t qRefAt = 0;  // 点额度卡要求刷新的时刻（等 bridge 回 qref
 int qRefAg = -1;      // 刷新的是哪个 Agent 的额度：0 Claude / 1 Codex / 2 DeepSeek
 inline bool qRefreshing(int a) { return qRefAt && qRefAg == a && millis() - qRefAt < 15000; }
 int setScroll[7] = {0}, setContentH[7] = {0};  // 设置页各分区的滚动位置 / 内容高度（配对请求到来时 net_link.ino 要滚回顶部）
-int setSec = 0;           // 设置页当前分区：0 声音 / 1 连接 / 2 显示 / 3 雷达 / 4 关于 / 5 旧的电脑 / 6 伙伴
+int setSec = 1;           // 设置页当前分区：0 声音 / 1 连接 / 2 显示 / 4 关于 / 5 旧的电脑 / 6 伙伴
+String customToastTitle, customToastBody;
+uint32_t customToastUntil = 0;
+bool wifiReportPending = false;
 bool clockPinned = false, clockDismissed = false;  // 待机时钟：手动打开 / 这次离开里手动关掉了（ui_scene.ino）
 int txtClipL = 0, txtClipR = 480, txtClipT = 0, txtClipB = 32767;  // 文字缓存绘制的裁剪范围（跑马灯、翻页钟用，ui_textcache.ino）；默认下边界不限，由当前画布高度兜底（路由列表缓存图高于 272）
 int homeDateX = 0;        // 首页状态栏日期时钟的起点 x，0 表示还没画过
 int homeIconX = 0;        // 首页状态栏齿轮按钮的 x，0 表示还没画过
-int homeAlertX[4], homeAlertW[4], homeAlertSec[4], homeAlertN = 0;  // 状态栏异常提示（电量 / Wi-Fi / 麦克风 / 有人靠近）的位置，点了去设置的哪个分区（-1 = 雷达页）
+int homeAlertX[4], homeAlertW[4], homeAlertSec[4], homeAlertN = 0;  // 状态栏异常提示（电量 / Wi-Fi / 麦克风）的位置，点了去设置的哪个分区
 bool cfgMeetMute = true;   // 有人说话 / 开会时不播报语音
 bool cfgGreet = true;      // 离开回来时打招呼
 bool cfgClock = true;      // 离开电脑时首页显示待机时钟
@@ -37,7 +40,7 @@ bool cfgShowAcct = false;  // 显示完整账号（邮箱）；默认打码，�
 // ---------- Agent 开关（设置 → 伙伴，存 NVS；bit0 Claude / bit1 Codex / bit2 DeepSeek / bit3 Antigravity）----------
 const int AG_N = 4;
 const int AG_ALL = (1 << AG_N) - 1;
-bool cfgAgOn[AG_N] = {true, true, true};
+bool cfgAgOn[AG_N] = {true, true, true, true};
 inline bool agOn(int a) { return a >= 0 && a < AG_N && cfgAgOn[a]; }
 inline int agMask() {
   int m = 0;
@@ -92,7 +95,6 @@ uint32_t dbgUntil = 0;  // 调试：强制显示某个反应 / 待机时钟（{"
 int dbgReact = 0;
 int dbgMode = -1;  // 调试：强制 Clawd 显示某个状态（Mode 的编号）15 秒，录屏 / 截图核对动作用
 bool dbgStandby = false;
-bool dbgRadarDemo = false;  // 调试：雷达演示数据（{"t":"ui","rdemo":1}，15 秒）
 
 // ---------- Codex（bridge 发 {"t":"cx"} / {"t":"cusage"}，字段同 Claude 的 state / usage）----------
 int cxMode = 0;  // Mode 枚举值（M_OFFLINE = 0）
@@ -140,32 +142,6 @@ uint16_t dsBars[24];                // 今天每小时的请求数（0~1000）
 int dsBarN = 0, dsHour = -1;        // 小时数、现在是第几个小时
 int backDs = 0;      // 离开期间 DeepSeek 完成的任务数
 
-// ---------- 毫米波雷达 HLK-LD2450（hw_radar.ino，接 P1：UART0，256000 波特率）----------
-struct RadarTarget { int16_t x, y, v; bool on; };  // x 左右、y 前方距离（毫米），v 速度（厘米/秒）
-RadarTarget radarT[3];
-uint32_t radarFrameAt = 0, radarFrames = 0;  // 最近一次收到完整数据帧的时间、累计帧数
-bool radarLog = false;                       // 调试：每秒经串口报 "RADAR ..."
-bool cfgRadarSeat = true;  // 用雷达判断你在不在座位（存 NVS）
-bool cfgPrivacy = true;    // 有人靠近时提醒（存 NVS）
-bool privacyOn = false;    // 有人靠近（正在提醒）
-uint32_t seatSeenAt = 0;   // 最近一次在座位区看到人的时间
-
-// 雷达屏方格查表（ui_radar.ino）：每个方格的位置、角度（0 = 正上方，顺时针）、到圆心的距离
-struct ScopeCell {
-  int16_t x, y;
-  int16_t ang;      // -60 ~ 60（0 = 正前方，右为正）
-  uint8_t dist;
-  uint16_t p1, p2;  // 扫描线经过这个角度时的两个相位（0~65535 = 一个来回）：一次往右、一次往左
-};
-struct ScopeTab {
-  ScopeCell *c = nullptr;
-  uint16_t *base = nullptr;  // 每个方格的底色（距离环、十字线、座位弧、盲区），量程、座位状态或盲区变了才重算
-  int n = 0, ox = 0, oy = 0, r = 0, cell = 0;
-  int baseRange = -1;
-  uint16_t baseSeat = 0;
-  int baseShadow = 0;  // 画盲区时的方向和距离（0 = 不画）
-};
-
 // ---------- 节能（hw_act.ino 的 powerTick）----------
 int cfgSleepMin = 15;      // 离开多少分钟后熄屏，0 = 从不（存 NVS）
 bool cfgMicPause = true;   // 离开时暂停麦克风（存 NVS）
@@ -186,13 +162,6 @@ struct TxtEnt {
   String s;
 };
 
-// 座位标定（设置 → 雷达 → 标定座位）：你正常坐好时的位置（毫米），以它为中心判断在不在座位、有没有人靠近
-bool seatCal = false;
-int seatCalX = 0, seatCalY = 0;
-uint32_t calibUntil = 0;  // 正在标定（5 秒）
-long calibSumX = 0, calibSumY = 0;
-int calibN = 0;
-String calibMsg = "";
 bool cfgNightDim = true;   // 夜里（23:00～7:00）自动调暗（存 NVS）
 struct DoneSrc { uint32_t bi, use; long seq[AG_N]; };  // 完成次数的一个来源（bridge 进程），见 ui_toast.ino
 int doneToday[AG_N] = {}; // 今天完成的任务数：按伙伴统计

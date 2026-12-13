@@ -5,8 +5,8 @@ Set-Location $PSScriptRoot
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "需要 uv（Python 环境管理工具），从官方脚本安装：https://astral.sh/uv/install.ps1"
     powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
-    $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
-    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Write-Host "uv 安装失败"; exit 1 }
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Write-Host "uv 安装失败；可先手动安装 uv，或设置 UV_DEFAULT_INDEX 镜像源后重试"; exit 1 }
 }
 $py = Join-Path $PSScriptRoot "bridge\.venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {

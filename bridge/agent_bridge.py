@@ -64,6 +64,7 @@ FRAME_MAGIC = b"\xa5\x5aFR"
 OUT_FPS = 25
 FFMPEG = shutil.which("ffmpeg") or ("/opt/homebrew/bin/ffmpeg" if host.IS_MAC else "ffmpeg")
 STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state")
+CONFIG_FILE = os.path.join(STATE_DIR, "config.json")  # 持久化端口与链路模式，launchd 自启也可读取
 USAGE_FILE = os.path.join(STATE_DIR, "usage.json")
 LOG_FILE = os.path.join(STATE_DIR, "bridge.log")  # buddy.py 启动时传 --log，launchd 也会把 stdout 追加到这里
 LOCK_FILE = os.path.join(STATE_DIR, "bridge.lock")
@@ -96,8 +97,11 @@ SFX_PREFIX = {"codex": "c", "deepseek": "d", "antigravity": "a"}
 last_event_ts = dict.fromkeys(AGENT_ORDER, time.time())
 done_n = dict.fromkeys(AGENT_ORDER, 0)
 agy_lock = threading.Lock()
+agy_wake = threading.Event()
 agy_quota = {}
 agy_quota_at = 0
+wifi_wait = threading.Event()
+wifi_result = {}
 last_done = {}  # 每个 Agent 最近一次完成：(时刻, 这一轮用了几秒, 项目名)
 
 
@@ -120,10 +124,13 @@ def set_agent_mask(mask):
     if not mask or mask == agent_mask:
         return False
     was_ds = agent_enabled("deepseek")
+    was_ag = agent_enabled("antigravity")
     agent_mask = mask
     agent_mask_seq += 1
     if agent_enabled("deepseek") and not was_ds and "ds_wake" in globals():
         ds_wake.set()  # 刚重新打开：立刻查余额，不用等下一轮 5 分钟轮询
+    if agent_enabled("antigravity") and not was_ag:
+        agy_wake.set()
     with lock:
         gone = [sid for sid, s in sessions.items() if not agent_enabled(s.get("agent", "claude"))]
         for sid in gone:
@@ -158,6 +165,29 @@ def _rotate_log():
         os.chmod(LOG_FILE + ".1", 0o600)
         os.truncate(LOG_FILE, 0)
     except (OSError, ValueError, AttributeError):  # pythonw 下没有 stdout
+        pass
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(updates):
+    cfg = load_config()
+    for k, v in updates.items():
+        if v is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = v
+    write_atomic(CONFIG_FILE, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
         pass
 
 
@@ -418,20 +448,10 @@ def key_loop(link):
                 link.send({"t": "key", "n": n})
 
 
-radar = {"p": None, "n": 0, "pv": 0, "seat": 1, "ts": 0.0}  # 板子雷达报来的：在不在座位、几个人、有没有人靠近
-RADAR_AWAY_SEC = 180  # 有雷达时：座位没人 3 分钟以上再回来才打招呼
-
-
-def radar_ok():
-    return radar["p"] is not None and radar["seat"] and time.time() - radar["ts"] < 25
-
-
 def act_loop(link):
-    """每秒把键鼠空闲时间发给板子；离开再回来时打招呼。
-    有雷达时以「座位上有没有人」为准（看视频不碰键盘也不算离开），没有雷达时看键鼠 5 分钟没动。"""
+    """每秒把键鼠空闲时间发给板子；键鼠 5 分钟没动再回来时打招呼。"""
     away_max = 0.0
     last_mic = None
-    away_since = None
     seen = False
     while True:
         time.sleep(1)
@@ -449,20 +469,9 @@ def act_loop(link):
                 log("电脑麦克风", "被占用（会议 / 语音）" if mic else "已释放")
             last_mic = mic
         link.send({"t": "act", "k": round(min(key, 99999), 1), "i": int(min(inp, 99999)), "m": int(mic)})
-        if radar_ok():
-            if not radar["p"]:
-                away_since = away_since or time.time()
-                if time.time() - away_since >= RADAR_AWAY_SEC:
-                    away_max = time.time() - away_since + 10  # 板子报座位没人前有 8 秒宽限，加上雷达目标保留 1.5 秒
-                back = False
-            else:
-                back = bool(away_max)
-                away_since = None
-        else:
-            away_since = None
-            if inp >= AWAY_SEC:
-                away_max = max(away_max, inp)
-            back = bool(away_max) and inp < 5
+        if inp >= AWAY_SEC:
+            away_max = max(away_max, inp)
+        back = bool(away_max) and inp < 5
         if back:  # 回来了
             now = time.time()
             with alock:
@@ -736,25 +745,41 @@ def agy_usage(groups):
     return quota
 
 
-def read_agy_quota():
+def agy_cli_status():
     exe = "agy.exe" if os.name == "nt" else "agy"
-    cli = shutil.which(exe) or shutil.which(os.path.expanduser("~/.local/bin/" + exe))
+    cands = [shutil.which(exe), shutil.which(os.path.expanduser("~/.local/bin/" + exe))]
+    if host.IS_MAC:
+        cands.append("/Applications/Antigravity.app/Contents/Resources/app/bin/agy")
+    cli = next((c for c in cands if c and os.path.exists(c)), None)
     if not cli:
+        return {"path": None, "version": None, "ok": False}
+    opts = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 10,
+            "env": dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")}
+    try:
+        version = subprocess.run([cli, "--version"], check=True, **opts).stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        return {"path": cli, "version": None, "ok": False}
+    m = re.fullmatch(r"\d+\.\d+\.\d+", version)
+    ok = bool(m and tuple(map(int, version.split("."))) >= (1, 5, 22))
+    return {"path": cli, "version": version, "ok": ok}
+
+
+def read_agy_quota():
+    st = agy_cli_status()
+    if not st["ok"]:
         return {}
     opts = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 30,
             "env": dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")}
-    version = subprocess.run([cli, "--version"], check=True, **opts).stdout.strip()
-    if not re.fullmatch(rb"\d+\.\d+\.\d+", version) or tuple(map(int, version.split(b"."))) < (1, 5, 22):
-        return {}
-    response = subprocess.run([cli, "usage", "--json"], check=True, **opts)
+    response = subprocess.run([st["path"], "usage", "--json"], check=True, **opts)
     return agy_usage(json.loads(response.stdout)["command"]["data"]["groups"])
 
 
 def agy_quota_loop(link):
     global agy_quota, agy_quota_at
     while True:
+        agy_wake.clear()
         if not agent_enabled("antigravity") or link.kind() not in ("usb", "wifi"):
-            time.sleep(2)
+            agy_wake.wait(2)
             continue
         if os.path.isdir(os.path.expanduser("~/.gemini/antigravity")):
             try:
@@ -763,7 +788,7 @@ def agy_quota_loop(link):
                     agy_quota, agy_quota_at = quota, time.time()
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
                 log("Antigravity 额度查询失败", type(e).__name__)
-        time.sleep(300)
+        agy_wake.wait(300)
 
 
 def handle_usage(data):
@@ -821,14 +846,15 @@ class Link:
         self.ser = None
         self.wlock = threading.RLock()
 
+    def find_ports(self):
+        return [p.device.replace("/dev/tty.", "/dev/cu.") for p in list_ports.comports() if p.vid == ESPRESSIF_VID]
+
     def find_port(self):
-        if host.env("PORT"):  # 同时插着几块 ESP32 时手动指定
-            dev = host.env("PORT")
-            return dev if os.path.exists(dev) else None
-        for p in list_ports.comports():
-            if p.vid == ESPRESSIF_VID:
-                return p.device.replace("/dev/tty.", "/dev/cu.")
-        return None
+        dev = host.env("PORT") or load_config().get("port")
+        if dev:  # 同时插着几块 ESP32 时手动指定；Windows COM10+ 不能用 os.path.exists 判断
+            return dev if (host.IS_WIN or os.path.exists(dev)) else None
+        ports = self.find_ports()
+        return ports[0] if ports else None
 
     def ensure(self):
         with self.wlock:
@@ -926,7 +952,7 @@ def save_device(d):
 
 
 def net_mode(dev=None):
-    m = host.env("NET") or (dev or load_device() or {}).get("mode") or "auto"
+    m = host.env("NET") or load_config().get("net") or (dev or load_device() or {}).get("mode") or "auto"
     if m not in ("listen", "dial"):
         m = "dial" if host.IS_WIN else "listen"
     return m
@@ -1102,20 +1128,39 @@ class NetLink:
             self.send_raw(b"\x04")
 
 
+def _is_private_ipv4(ip):
+    a, b = (int(x) for x in ip.split(".")[:2])
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
 def lan_ips():
-    """本机的局域网 IPv4（10 / 172.16~31 / 192.168），跳过回环和代理软件的虚拟网卡（198.18.x 之类）。"""
-    out = []
+    """本机的局域网 IPv4（10 / 172.16~31 / 192.168），优先物理网卡并跳过常见虚拟网卡（utun / bridge / vmnet 等）。"""
+    skip_if = ("lo", "utun", "bridge", "awdl", "llw", "anpi", "ap", "vmnet", "vmenet", "vboxnet", "docker", "tun", "tap")
+    phys, rest = [], []
     try:
         if host.IS_MAC:
             txt = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
-            cand = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", txt)
-        else:
-            cand = [a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+            iface, active = "", False
+            for line in txt.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    iface = line.split(":", 1)[0]
+                    active = False
+                elif "status: active" in line:
+                    active = True
+                m = re.search(r"\binet (\d+\.\d+\.\d+\.\d+)\b", line)
+                if m and _is_private_ipv4(m.group(1)):
+                    ip = m.group(1)
+                    if iface.startswith("en") and active and ip not in phys:
+                        phys.append(ip)
+                    elif not iface.startswith(skip_if) and ip not in rest:
+                        rest.append(ip)
+            return phys + [ip for ip in rest if ip not in phys]
+        cand = [a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
     except (OSError, subprocess.SubprocessError):
         cand = []
+    out = []
     for ip in cand:
-        a, b = (int(x) for x in ip.split(".")[:2])
-        if (a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)) and ip not in out:
+        if _is_private_ipv4(ip) and ip not in out:
             out.append(ip)
     return out
 
@@ -1127,7 +1172,7 @@ def local_dial(board_ip=None):
     if board_ip:
         pre = board_ip.rsplit(".", 1)[0] + "."
         ips.sort(key=lambda ip: not ip.startswith(pre))
-    out = ips[:3]
+    out = ips[:4]
     name = ""
     if host.IS_MAC:
         try:
@@ -1234,18 +1279,22 @@ def discover(board_id="*", wait=1.5):
     return list(found.values())
 
 
-def wifi_pair_cli():
-    """buddy pair --wifi：没有 USB 时和板子配对。板子上先打开 设置 → 电脑 → 添加电脑；两边显示同一个 6 位验证码，在板子上点「允许」。"""
+def wifi_pair_cli(target_ip=None):
+    """buddy pair --wifi [--ip IP]：没有 USB 时和板子配对。板子上先打开 设置 → 连接 → 添加电脑；两边显示同一个 6 位验证码，在板子上点「允许」。"""
     if AESGCM is None:
         print("缺少 cryptography 包：先运行 setup 或 pip install -r requirements.txt")
         return 1
-    print("在局域网里找板子……")
-    boards = [b for b in discover("*", 2.0) if b[2]]
-    if not boards:
-        print("没找到打开了配对窗口的板子：在板子上进入 设置 → 电脑 → 添加电脑，再运行一次（两边要在同一个 Wi-Fi 里）")
-        return 1
-    ip, bid, _ = boards[0]
-    print(f"找到板子 {bid}（{ip}）")
+    if target_ip:
+        ip, bid = target_ip, None
+        print(f"直连板子 {ip}……")
+    else:
+        print("在局域网里找板子……")
+        boards = [b for b in discover("*", 2.0) if b[2]]
+        if not boards:
+            print("没找到打开了配对窗口的板子：在板子上进入 设置 → 连接 → 添加电脑，再运行一次（或传 --ip <板子IP>）")
+            return 1
+        ip, bid, _ = boards[0]
+        print(f"找到板子 {bid}（{ip}）")
     dev = load_device()
     hid = dev["host_id"] if dev else secrets.token_hex(8)
     mode = net_mode(dev)
@@ -1260,6 +1309,7 @@ def wifi_pair_cli():
         if len(hello) != 3 or hello[0] != "BUDDY/2":
             print("板子回的不对：", " ".join(hello))
             return 1
+        bid = bid or hello[1]
         nb = hello[2]
         line = f"PAIR {hid} {pub_h.hex()} {NET_PORT} {base64.b64encode(name.encode()).decode()} {','.join(dial) or '-'}"
         s.sendall((line + "\n").encode())
@@ -2005,7 +2055,7 @@ rec = Recorder()
 
 
 def device_line(line, src="usb"):
-    """设备的一行文字输出：设置同步（CFG）、雷达（PRES）、换 Codex 账号（CXACC）、刷新额度（QREF agent）、Wi-Fi 配对（HELLO / PAIRED）、
+    """设备的一行文字输出：设置同步（CFG）、换 Codex 账号（CXACC）、刷新额度（QREF agent）、Wi-Fi 配对（HELLO / PAIRED / WIFI）、
     性能 / 扫描 / 调试日志；其余丢弃。src：从 USB 还是 Wi-Fi 收到的（配对只认 USB）。"""
     global codex_pick
     if line.startswith(b"HELLO ") and src == "usb":
@@ -2023,6 +2073,14 @@ def device_line(line, src="usb"):
                 log("wifi: 已配对板子", r.get("id"), "，拔掉 USB 后自动走 Wi-Fi")
                 pending_pair.clear()
         except (ValueError, OSError):
+            pass
+    elif line.startswith(b"WIFI ") and src == "usb":
+        try:
+            r = json.loads(line[5:])
+            wifi_result.clear()
+            wifi_result.update(r)
+            wifi_wait.set()
+        except ValueError:
             pass
     elif line.startswith(b"QREF"):
         agent = line[4:].decode(errors="replace").strip()
@@ -2042,16 +2100,6 @@ def device_line(line, src="usb"):
         except OSError:
             pass
         log("Codex 额度账号：", names.get(codex_pick) or "自动")
-    elif line.startswith(b"PRES "):
-        try:
-            pr = json.loads(line[5:])
-            if pr.get("p") != radar["p"] and radar["p"] is not None:
-                log("雷达：", "你回到座位" if pr.get("p") else "座位没人", f"· {pr.get('n')} 人")
-            if pr.get("pv") != radar["pv"]:
-                log("雷达：", "有人靠近" if pr.get("pv") else "靠近的人走了")
-            radar.update(p=pr.get("p"), n=pr.get("n", 0), pv=pr.get("pv", 0), seat=pr.get("seat", 1), ts=time.time())
-        except (ValueError, AttributeError):
-            pass
     elif line.startswith(b"CFG "):
         try:
             cfg = json.loads(line[4:])
@@ -2063,7 +2111,7 @@ def device_line(line, src="usb"):
                 set_agent_mask(int(cfg.get("agents") or 0))
         except (ValueError, KeyError, TypeError):
             pass
-    elif line.startswith((b"PERF", b"SCAN", b"MIC", b"SPK", b"RADAR", b"BAT")):
+    elif line.startswith((b"PERF", b"SCAN", b"MIC", b"SPK", b"BAT")):
         log(line.decode(errors="replace").strip())
 
 
@@ -2344,6 +2392,34 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/say":  # 测试：/say?text=你好
             say(q.get("text", ["你好，我是 Agent Buddy"])[0][:200])
             self._reply(200, "ok")
+        elif path == "/toast":
+            body = self._body()
+            title = str(body.get("title") or q.get("title", ["Agent Buddy"])[0])[:40]
+            msg = str(body.get("body") or q.get("body", [""])[0])[:80]
+            ms = int(body.get("ms") or qnum(q, "ms", 6000, 1000, 15000))
+            ok = link.send({"t": "toast", "title": title, "body": msg, "ms": ms})
+            self._reply(200 if ok else 503, "ok" if ok else "串口或 Wi-Fi 未连接")
+        elif path == "/wifi":
+            if link.kind() != "usb":
+                self._json({"ok": False, "error": "配置 Wi-Fi 需要先用 USB 连接板子"}, 400)
+                return
+            body = self._body()
+            forget = bool(body.get("forget") or q.get("forget", ["0"])[0] == "1")
+            ssid = str(body.get("ssid") or q.get("ssid", [""])[0])
+            pw = str(body.get("pass") or q.get("pass", [""])[0])
+            if not forget and not ssid:
+                self._json({"ok": False, "error": "缺少 ssid"}, 400)
+                return
+            wifi_wait.clear()
+            wifi_result.clear()
+            cmd = {"t": "wifi", "forget": 1} if forget else {"t": "wifi", "ssid": ssid, "pass": pw}
+            if not link.send(cmd):
+                self._json({"ok": False, "error": "串口发送失败"}, 503)
+                return
+            if not wifi_wait.wait(18):
+                self._json({"ok": False, "error": "等待板子响应超时（旧固件不支持经 USB 配网，可在板子 设置 → 连接 手动连接）"}, 504)
+                return
+            self._json(dict(wifi_result))
         elif path == "/snap":
             self._json(capture(link, 0.4, video=False))
         else:
@@ -2355,7 +2431,7 @@ class Handler(BaseHTTPRequestHandler):
                 u = dict(usage)
             self._reply(200, json.dumps({"display": aggregate(), "usage": u, "antigravity": aggregate("antigravity"),
                                     "serial": bool(link.ser), "link": link.kind(),
-                                    "wifi": link.net.peer}, ensure_ascii=False, indent=2),
+                                    "wifi": link.net.peer, "ports": link.usb.find_ports()}, ensure_ascii=False, indent=2),
                         "application/json; charset=utf-8")
         elif path == "/record":
             self._json(rec.status)

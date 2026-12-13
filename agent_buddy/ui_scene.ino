@@ -253,7 +253,7 @@ void drawDeskProps(uint32_t now) {
 // ---------- 显示器：Agent 在干什么 ----------
 // 屏幕上的一块：显示一个 Agent 的状态。(x, w) 为这一块的范围，窄的时候内容跟着缩小
 // 显示器上现在显示的是什么：点显示器就进对应的页面（MON_CLAUDE / MON_CODEX / MON_DS 和 Agent 序号一致）
-enum { MON_CLAUDE, MON_CODEX, MON_DS, MON_AGY, MON_SPLIT, MON_RADAR };
+enum { MON_CLAUDE, MON_CODEX, MON_DS, MON_AGY, MON_SPLIT };
 int monShow = MON_CLAUDE, monSplit[2] = {0, 1};  // 分屏时左右两半各是哪个 Agent
 
 void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
@@ -265,6 +265,7 @@ void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
   switch (md) {
     case M_OFFLINE:
       for (int k = 0; k < 3; k++) gfx->fillRect(x + 10 + k * 8, SC_Y + 8 + k * 6, 20, 2, 0x18C3);  // 反光
+      if (!narrow) pxText("插 USB 或点齿轮", cx - pxW("插 USB 或点齿轮", 1) / 2, cy + 4, P_DIM, 1);
       line = "未连接";
       lc = P_DIM;
       break;
@@ -324,16 +325,7 @@ void monitorPane(int x, int w, int a, int md, const String &lb, uint32_t now) {
       line = "压缩上下文";
       break;
     }
-    default: {  // 待命 / 睡觉：有雷达时显示迷你雷达屏，否则是命令行光标
-      if (radarFresh() && !narrow) {
-        monShow = MON_RADAR;
-        drawMiniScope(x, SC_Y, w, SC_H, now);
-        int n = radarCount();
-        line = n ? String(n) + " 人" : String("没人");
-        pxText("雷达", x + 5, SC_Y + 13, 0x1BC9, 1);  // 左上角：扇形外的空白处
-        pxText(line, x + w - 5 - pxW(line, 1), SC_Y + 13, P_GREEN, 1);
-        return;
-      }
+    default: {  // 待命 / 睡觉：命令行光标
       pxText(">", x + 8, SC_Y + 22, P_GREEN, 1);
       if ((now / 500) % 2) gfx->fillRect(x + 18, SC_Y + 13, 7, 10, P_TEXT);
       line = md == M_SLEEP ? String("休息中") : String("待命");
@@ -369,7 +361,7 @@ void drawMonitor(uint32_t now) {
   bool both = n >= 2 && agPri(agMode(ord[0])) >= 4 && agPri(agMode(ord[1])) >= 4;
   int a0 = ord[0], md = agMode(a0);
   gfx->fillRect(SC_X, SC_Y, SC_W, SC_H, md == M_OFFLINE ? 0x0000 : 0x0841);
-  monShow = both ? MON_SPLIT : a0;  // 迷你雷达在 monitorPane 里改成 MON_RADAR
+  monShow = both ? MON_SPLIT : a0;
   if (both) {
     int hw = SC_W / 2;
     monSplit[0] = min(ord[0], ord[1]);  // 左右按固定顺序放，不随谁更忙跳来跳去
@@ -608,10 +600,6 @@ void sceneTap(int x, int y) {
     buddyAgent = 0;
     setScreen(SCR_BUDDY);  // 点 Clawd 进 Agent Buddy 页（戳它的效果留在 Buddy 页里）
   } else if (x >= MON_X && x < MON_X + MON_W) {  // 显示器：显示的是什么，就进什么
-    if (monShow == MON_RADAR) {
-      setScreen(SCR_RADAR);
-      return;
-    }
     int a = monShow == MON_SPLIT ? monSplit[x >= SC_X + SC_W / 2 ? 1 : 0] : monShow;  // 分屏：点哪半边进哪个
     if (a >= 0 && a < AG_N && agOn(a)) {
       buddyAgent = a;
