@@ -1162,49 +1162,72 @@ def dsh_plugin_version(pkg, profile="desktop"):
         return None
 
 
-def dsh_profile_ready(profile):
-    """确认某个官方 dsh profile 已装有 hooks 插件；缺插件时尝试用 dsh CLI 安装。"""
-    if profile == "desktop":
-        return dsh_desktop_plugin()
-    if dsh_plugin_version(DSH_PLUGIN, profile) and dsh_plugin_version(DSH_PROTOCOL, profile):
-        return True
-    cli = shutil.which("dsh") or (DSH_DESKTOP_CLI if os.path.exists(DSH_DESKTOP_CLI) else None)
-    if not cli:
-        bad(f"DeepSeek Harness {profile} profile 缺少 {DSH_PLUGIN} 插件且未找到 dsh 命令，跳过写入")
+def dsh_cli_runtime():
+    cli = shutil.which("dsh")
+    if cli:
+        try:
+            r = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=10,
+                               encoding="utf-8", errors="replace", creationflags=NO_WINDOW if IS_WIN else 0)
+            match = re.search(r"\b(\d+\.\d+\.\d+(?:-[\w.-]+)?)\b", r.stdout)
+            if r.returncode == 0 and match:
+                return cli, match[1]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if os.path.exists(DSH_DESKTOP_CLI):
+        return DSH_DESKTOP_CLI, dsh_desktop_version()
+    return None, None
+
+
+def dsh_bundle_spec(profile_dir, bundle_dir, version):
+    try:
+        with open(os.path.join(profile_dir, "package.json"), encoding="utf-8") as f:
+            spec = json.load(f).get("dependencies", {}).get(DSH_BUNDLE)
+        if not spec or not spec.startswith("file:"):
+            return None
+        if not os.path.samefile(os.path.join(profile_dir, spec[5:]), bundle_dir):
+            return None
+        path = os.path.join(bundle_dir, "package.json")
+        with open(path, encoding="utf-8") as f:
+            pkg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if pkg.get("name") != DSH_BUNDLE:
+        return None
+    deps = pkg.setdefault("dependencies", {})
+    if any(deps.get(p) != version for p in (DSH_PLUGIN, DSH_PROTOCOL)):
+        deps.update({DSH_PLUGIN: version, DSH_PROTOCOL: version})
+        backup(path, "install")
+        write_atomic(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n")
+    return spec
+
+
+def dsh_profile_ready(profile, cli, version):
+    packages = (DSH_PLUGIN, DSH_PROTOCOL)
+    installed = [dsh_plugin_version(p, profile) for p in packages]
+    if profile == "web" and dsh_alt_version():
+        return dsh_alt_installed()[0] and installed == [dsh_alt_version()] * 2
+    if not version or not cli:
+        if all(installed) and installed[0] == installed[1]:
+            return True
+        missing = [p for p, v in zip(packages, installed) if not v]
+        reason = "缺少 " + "、".join(missing) if missing else "hooks 依赖版本不一致"
+        bad(f"DeepSeek Harness {profile}：{reason}，无法确定内核版本，跳过安装")
         return False
-    ver = dsh_desktop_version() if cli == DSH_DESKTOP_CLI else None
-    specs = [f"{p}@{ver}" if ver else p for p in (DSH_PLUGIN, DSH_PROTOCOL)]
-    info(f"DeepSeek Harness {profile}：安装 {'、'.join(specs)}")
-    r = subprocess.run([cli, "plugin", "--profile", profile, "add", *specs],
+    if installed == [version, version]:
+        return True
+    spec = dsh_bundle_spec(DSH_ALT_PROFILE, DSH_BUNDLE_DIR, version) if profile == "web" else None
+    args = [spec] if spec else ["--save-exact", *(f"{p}@{version}" for p in packages)]
+    info(f"DeepSeek Harness {profile}：安装 hooks {version}")
+    r = subprocess.run([cli, "plugin", "--profile", profile, "add", *args],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
                        creationflags=NO_WINDOW if IS_WIN else 0)
     if r.returncode:
-        bad(f"DeepSeek Harness {profile} 安装插件失败：" + (r.stderr or r.stdout).strip().splitlines()[-1][:160])
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        reason = next((line for line in lines if "ERR_" in line), lines[-1] if lines else str(r.returncode))
+        bad(f"DeepSeek Harness {profile} 安装插件失败：{reason[:200]}")
         return False
-    return True
-
-
-def dsh_desktop_plugin():
-    """桌面版（Electron）没有打包 hooks 兼容插件（命令行版 dsh 带了）：用桌面版自带的命令行，按桌面版的版本装进它的 profile。
-    桌面版自动更新后插件还是旧版本，和新内核对不上就加载不了（事件进不来）：版本不一致时也重装。
-    返回 True 表示能用（装好了 / 没有桌面版）；装不上返回 False，这时不能挂插件，否则桌面版启动会报错。"""
-    prof = os.path.join(DSH_HOME, "profiles", "desktop")
-    if not os.path.isdir(prof):
-        return True
-    ver = dsh_desktop_version()
-    # 插件依赖的 dsh-hook-protocol 是 peerDependency，pnpm 不装、桌面版也没带；不显式装同版本的话，
-    # Node 会往上找到 ~/.dsh/profiles/node_modules 里旧版本的那一份，导入失败，插件显示「未运行」
-    need = [p for p in (DSH_PLUGIN, DSH_PROTOCOL) if not dsh_plugin_version(p) or (ver and dsh_plugin_version(p) != ver)]
-    if not need:
-        return True
-    if not ver or not os.path.exists(DSH_DESKTOP_CLI):
-        bad("DeepSeek Harness 桌面版：找不到它自带的命令行，装不了 hooks 插件")
-        return False
-    info(f"DeepSeek Harness 桌面版：安装 {'、'.join(need)}@{ver}（桌面版没有自带）")
-    r = subprocess.run([DSH_DESKTOP_CLI, "plugin", "--profile", "desktop", "add", *(f"{p}@{ver}" for p in need)], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", creationflags=NO_WINDOW if IS_WIN else 0)
-    if r.returncode:
-        bad("安装失败：" + (r.stderr or r.stdout).strip().splitlines()[-1][:160])
+    if any(dsh_plugin_version(p, profile) != version for p in packages):
+        bad(f"DeepSeek Harness {profile}：安装后 hooks 依赖版本与 {version} 不一致")
         return False
     return True
 
@@ -1221,7 +1244,7 @@ def has_official_dsh():
     return any(os.path.exists(os.path.join(root, d, "package.json")) for d in (os.listdir(root) if os.path.isdir(root) else []) if d != "web")
 
 
-def dsh_patch_files(only_ready=False):
+def dsh_patch_files():
     """要挂插件的配置层：每个 profile 自己的 cordis.patch.yml（~/.dsh/profiles/*/）。
     桌面版只读 profile 自己这一层，不读 ~/.dsh/cordis.patch.yml，所以不能只写全局那一份；
     还没有任何 profile（只用 npx 跑过）时退回全局那一份。"""
@@ -1229,11 +1252,7 @@ def dsh_patch_files(only_ready=False):
     profs = sorted(d for d in (os.listdir(root) if os.path.isdir(root) else [])
                    if os.path.exists(os.path.join(root, d, "package.json"))
                    and not (not IS_WIN and dsh_alt_version() and os.path.join(root, d) == DSH_ALT_PROFILE))  # macOS 版 web 由组合包挂插件；Windows 版照常写这一层
-    if only_ready:
-        profs = [d for d in profs if dsh_profile_ready(d)]
-        if not profs and not os.path.isdir(root):
-            return [DSH_PATCH]
-        return [os.path.join(root, d, "cordis.patch.yml") for d in profs]
+
     return [os.path.join(root, d, "cordis.patch.yml") for d in profs] or [DSH_PATCH]
 
 
@@ -1244,7 +1263,10 @@ def dsh_patch_edit(path, on, block=None):
             text = f.read()
     except FileNotFoundError:
         text = ""
-    new = re.sub(rf"\n?{re.escape(DSH_MARK)}：.*?{re.escape(DSH_MARK)} 结束 ----\n?", "", text, flags=re.S)
+    mark = re.escape(DSH_MARK)
+    new = re.sub(
+        rf"(?m)(?:^\n?{mark}：[^\n]*\n)?^- insert:\n    - id: agent-buddy-hooks\n"
+        rf"(?:[ \t]+[^\n]*\n|\n)*{mark} 结束 ----(?:\n|$)", "", text)
     if on:
         new = (new.rstrip("\n") + "\n" if new.strip() else "") + (block or dsh_block())
     if new == text:
@@ -1279,9 +1301,21 @@ def deepseek_hooks_official(on):
     if unopened and not os.path.isdir(os.path.join(DSH_HOME, "profiles")):
         bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
         return False
-    targets = dsh_patch_files(only_ready=on)
-    if on and os.path.isdir(os.path.join(DSH_HOME, "profiles")) and not targets:
-        return False
+    targets = dsh_patch_files()
+    ready = True
+    if on and DSH_PATCH not in targets:
+        runtime = dsh_cli_runtime()
+        available = []
+        for path in targets:
+            profile = os.path.basename(os.path.dirname(path))
+            host = (DSH_DESKTOP_CLI, dsh_desktop_version()) if profile == "desktop" and desktop else runtime
+            if dsh_profile_ready(profile, *host):
+                available.append(path)
+            else:
+                ready = False
+        if not available:
+            return False
+        targets = available
     changed, backed = [], False
     for path in targets:
         done, bk = dsh_patch_edit(path, on)
@@ -1304,7 +1338,7 @@ def deepseek_hooks_official(on):
         ok("DeepSeek Harness hooks " + ("已是最新" if on else "本来就没有"))
         if unopened:
             bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
-        return not unopened
+        return ready and not unopened
     if on and have != want:
         write_atomic(DSH_HOOKS, want)
     elif not on and have is not None:
@@ -1314,7 +1348,7 @@ def deepseek_hooks_official(on):
        + ("；完全退出 dsh 再打开生效" if on else ""))
     if unopened:
         bad(f"DeepSeek Harness 桌面版还没打开过：先打开一次，再运行 {TOOL} hooks on")
-    return not unopened
+    return ready and not unopened
 
 
 def agy_cli_info():
@@ -1449,21 +1483,29 @@ def status():
                                                                              else f"缺 ~/.dsh/agent-buddy-hooks.json（{TOOL} hooks on）"))
     if has_official_dsh():  # 官方桌面版 / 命令行版
         hooked = os.path.exists(DSH_HOOKS)
+        _, cli_version = dsh_cli_runtime()
+        desktop_version = dsh_desktop_version() if os.path.exists(DSH_DESKTOP_CLI) else None
         for path in dsh_patch_files():
             try:
                 with open(path, encoding="utf-8-sig") as f:
-                    hooked = hooked and DSH_MARK in f.read()
+                    hooked = hooked and f.read().count("id: agent-buddy-hooks") == 1
             except OSError:
                 hooked = False
-        if os.path.exists(DSH_DESKTOP_CLI) and not os.path.isdir(os.path.join(DSH_HOME, "profiles", "desktop")):
+            if path == DSH_PATCH:
+                continue
+            profile = os.path.basename(os.path.dirname(path))
+            version = desktop_version if profile == "desktop" and desktop_version else cli_version
+            if profile == "web" and alt:
+                version = alt
+            for pkg in (DSH_PLUGIN, DSH_PROTOCOL):
+                installed = dsh_plugin_version(pkg, profile)
+                if not installed or (version and installed != version):
+                    hooked = False
+                    bad(f"DeepSeek Harness {profile}：{pkg} {installed or '未安装'}，内核 {version or '未知'}")
+        if desktop_version and not os.path.isdir(os.path.join(DSH_HOME, "profiles", "desktop")):
+            hooked = False
             bad(f"DeepSeek Harness 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
-        elif os.path.exists(DSH_DESKTOP_CLI) and not all(dsh_plugin_version(p) for p in (DSH_PLUGIN, DSH_PROTOCOL)):
-            bad(f"DeepSeek Harness 桌面版：缺 hooks 插件（{TOOL} hooks on）")
-        elif os.path.exists(DSH_DESKTOP_CLI) and dsh_desktop_version() and any(
-                dsh_plugin_version(p) != dsh_desktop_version() for p in (DSH_PLUGIN, DSH_PROTOCOL)):
-            bad(f"DeepSeek Harness 桌面版已更新到 {dsh_desktop_version()}，hooks 插件还是 {dsh_plugin_version(DSH_PLUGIN)}，"
-                f"加载不了（{TOOL} hooks on 更新，再重启桌面版）")
-        (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else f"没有（{TOOL} hooks on）"))
+        (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else f"需要更新（{TOOL} hooks on）"))
     if alt or pro or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
         key = os.environ.get("DEEPSEEK_API_KEY") or os.path.exists(os.path.join(STATE, "deepseek_key"))
         info("DeepSeek 余额 / 用量：从 magpie 读" + ("；没开 magpie 时用 API Key 查余额" if key else "（没开 magpie 时可设 DEEPSEEK_API_KEY 查余额）"))
