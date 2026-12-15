@@ -20,12 +20,16 @@ bool gtRead(uint16_t reg, uint8_t *buf, size_t n) {
   return true;
 }
 
-void gtWrite(uint16_t reg, const uint8_t *buf, size_t n) {
-  Wire.beginTransmission(GT_ADDR);
+bool gtWriteAddr(uint8_t addr, uint16_t reg, const uint8_t *buf, size_t n) {
+  Wire.beginTransmission(addr);
   Wire.write(reg >> 8);
   Wire.write(reg & 255);
   Wire.write(buf, n);
-  Wire.endTransmission();
+  return Wire.endTransmission() == 0;
+}
+
+void gtWrite(uint16_t reg, const uint8_t *buf, size_t n) {
+  gtWriteAddr(GT_ADDR, reg, buf, n);
 }
 
 uint8_t gtChecksum(const uint8_t *cfg) {
@@ -67,14 +71,29 @@ void touchInit() {
   Wire.setClock(400000);
 }
 
+void touchIntLow() {
+  pinMode(GT_INT, OUTPUT);
+  digitalWrite(GT_INT, LOW);
+}
+
 // 关机前调用：INT 压低后写 0x8040 = 5 进休眠（约几十 uA）。INT 脚在深睡时由 batHoldPins 锁成低电平；
 // 开机时 touchInit 拉 RST 复位芯片，自然就醒了
 void touchSleep() {
-  pinMode(GT_INT, OUTPUT);
-  digitalWrite(GT_INT, LOW);
+  touchIntLow();
   delay(2);
   uint8_t cmd = 5;
   gtWrite(0x8040, &cmd, 1);
+}
+
+// 冷启动未调用 touchInit() 时临时启用 I2C 令 GT911 进休眠，降低深睡电流
+void touchSleepCold() {
+  touchIntLow();
+  delay(2);
+  Wire.begin(GT_SDA, GT_SCL);
+  Wire.setTimeOut(20);
+  uint8_t cmd = 5;
+  if (!gtWriteAddr(GT_ADDR, 0x8040, &cmd, 1)) gtWriteAddr(0x14, 0x8040, &cmd, 1);
+  Wire.end();
 }
 
 // 有新状态时返回 true；没有新数据返回 false，调用方保持上一次的状态

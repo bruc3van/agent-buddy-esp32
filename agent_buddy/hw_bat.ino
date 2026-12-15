@@ -28,8 +28,9 @@ float batRead() {
 }
 
 // 低电量保护：电池快没电时一开屏幕 / Wi-Fi，升压芯片就扛不住，板子反复掉电重启，每次重启喇叭都「滴」一声。
-const float BAT_STOP_V = 3.30f, BAT_CUT_V = 3.50f, BAT_RESUME_V = 3.80f;
-const uint32_t BAT_LOW_WAKE_SEC = 30;
+const float BAT_CUT_V = 3.55f, BAT_RESUME_V = 3.80f;
+const uint32_t BAT_LOW_WAKE_SEC = 0;  // 停机后不再定时唤醒，避免打断 IP5306 的 32 秒轻载关断并拖入欠压震荡区
+const uint32_t BAT_BOOT_SOF_MS = 150;
 const float BAT_USB_V = 4.05f;  // 读数高于这个：插着 USB / 充电头（或电池是满的），不用防掉电重启
 bool batBootPending = false;    // 这次开机记了「没跑满 20 秒」，跑满后清掉
 
@@ -52,20 +53,21 @@ void batSleepFor(uint32_t sec) {
   spkShutdown();  // 运行中关机：先停掉播放，免得 DMA 反复播最后一块数据
   pinMode(GFX_BL, OUTPUT);
   digitalWrite(GFX_BL, LOW);
+  touchIntLow();
   batHoldPins(true);
   if (sec) esp_sleep_enable_timer_wakeup((uint64_t)sec * 1000000);
   esp_deep_sleep_start();
 }
 
-uint32_t batLowWakeSec(float voltage) {
-  return voltage < BAT_STOP_V ? 0 : BAT_LOW_WAKE_SEC;
+uint32_t batLowWakeSec() {
+  return BAT_LOW_WAKE_SEC;
 }
 
 void batRecordStop(Preferences &storage, float voltage, const char *stage) {
   storage.putBool("batlow", true);
   char record[96];
   snprintf(record, sizeof(record), "stage=%s v=%.3f uptime_ms=%lu wake_sec=%lu",
-           stage, voltage, (unsigned long)millis(), (unsigned long)batLowWakeSec(voltage));
+           stage, voltage, (unsigned long)millis(), (unsigned long)batLowWakeSec());
   storage.putString("bcut", record);
 }
 
@@ -120,8 +122,8 @@ bool offCheck() {
   float v = batReadStable();
   bool boot = false;
   if (offState == OFF_LOW_BATTERY) {
-    // 低电量插线时电压可能缓慢回升，每次都检查 USB 帧，避免漏掉接入。
-    boot = offUsbHost(800) || v >= 4.25f;
+    // 低电量插线时电压可能缓慢回升，仅短时检测 USB SOF 帧以减少满载拉流
+    boot = offUsbHost(BAT_BOOT_SOF_MS) || v >= 4.25f;
   } else if (offState == OFF_WAIT_UNPLUG) {
     if (v > offLastV) offLastV = v;
     else if (v < offLastV - OFF_JUMP_V) {
@@ -142,12 +144,6 @@ bool offCheck() {
     offStatShow = true;
     return true;
   }
-  if (offState == OFF_LOW_BATTERY && v < BAT_STOP_V) {
-    Preferences storage;
-    storage.begin("buddy", false);
-    storage.putUChar("bstop", (uint8_t)constrain((int)(v * 50), 0, 255));
-    storage.end();
-  }
   if (offState == OFF_WAIT_USB && v < BAT_CUT_V) {
     Preferences storage;
     storage.begin("buddy", false);
@@ -155,7 +151,7 @@ bool offCheck() {
     storage.end();
     offState = OFF_LOW_BATTERY;
   }
-  batSleepFor(offState == OFF_LOW_BATTERY ? batLowWakeSec(v) : OFF_WAKE_SEC);
+  batSleepFor(offState == OFF_LOW_BATTERY ? batLowWakeSec() : OFF_WAKE_SEC);
   return false;
 }
 
@@ -189,7 +185,7 @@ void powerOff() {
   if (batHas && batV < BAT_CUT_V) {
     batRecordStop(prefs, batV, "manual");
     prepareLowBatterySleep(batV);
-    batShutdown(batLowWakeSec(batV));
+    batShutdown(batLowWakeSec());
     return;
   }
   offState = batUsb ? OFF_WAIT_UNPLUG : OFF_WAIT_USB;
@@ -249,6 +245,7 @@ void batBootGuard() {
   pinMode(GFX_BL, OUTPUT);  // 断过电时锁定已经没了：先压低，确定要开机才放开
   digitalWrite(GFX_BL, LOW);
   spkPinsLow();
+  touchIntLow();
   if (!offCheck()) return;  // 手动关机了：没插 USB 就接着深睡（实际不会返回）
   batInit();
   float v = batReadStable();
@@ -262,7 +259,7 @@ void batBootGuard() {
   // 已经掉过电就不再放行，不然电池彻底没电时读数更低，反而会一直开机、一直响
   bool sleep = (low || weak) ? v < BAT_RESUME_V : (v > 2.8f && v < BAT_CUT_V);
   // 只用 USB 供电（拔掉了电池）时 BAT 脚的读数是充电芯片撑起来的，正常在 4.2V 左右，万一偏低也不能当成没电：
-  if (sleep && (offStatShow || offUsbHost(1500))) sleep = false;
+  if (sleep && (offStatShow || offUsbHost(BAT_BOOT_SOF_MS))) sleep = false;
   if (v < BAT_USB_V) batTraceAdd(p, reason, v, sleep);
   if (sleep) {
     if (!low || !p.isKey("bcut")) batRecordStop(p, v, "boot");
@@ -274,8 +271,9 @@ void batBootGuard() {
       if (p.isKey("bpct")) p.remove("bpct");
     }
     p.end();
+    if (reason != ESP_RST_DEEPSLEEP) touchSleepCold();
     prepareLowBatterySleep(v);
-    batSleepFor(batLowWakeSec(v));
+    batSleepFor(batLowWakeSec());
   }
   batHoldPins(false);  // 确定开机了才放开，I2S 启动前三根脚一直是低电平
   if (low) p.remove("batlow");
@@ -372,7 +370,7 @@ void batTick(uint32_t now) {
     batRecordStop(prefs, batV, "running");
     batRunFinish(now);
     prepareLowBatterySleep(batV);
-    batShutdown(batLowWakeSec(batV));
+    batShutdown(batLowWakeSec());
   }
   if (batBootPending && now > 20000) {  // 带着屏幕和 Wi-Fi 撑过 20 秒：电池扛得住
     batBootPending = false;
