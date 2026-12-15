@@ -688,11 +688,11 @@ void settingsTap(int x, int y) {
     settingsSave();
   } else if (id == H_PINV) {
     panelInv = !panelInv;
-    prefs.putBool("pinv", panelInv);
+    prefs.putBool(PANEL_INV_KEY, panelInv);
     fixPanel();
   } else if (id == H_PROT) {
     panelRot = (panelRot == 2) ? 0 : 2;
-    prefs.putUChar("prot", panelRot);
+    prefs.putUChar(PANEL_ROT_KEY, panelRot);
     fixPanel();
   }
 }

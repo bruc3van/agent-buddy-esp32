@@ -30,6 +30,9 @@ Arduino_GFX *lcd = new Arduino_NV3041A(bus, GFX_NOT_DEFINED /* RST */, 0 /* rota
 Arduino_Canvas *gfx = new FastCanvas(480, 272, lcd);  // 整帧画在 PSRAM 里再一次刷屏，避免闪烁
 bool panelInv = true;      // 屏幕校准：反色（见 fixPanel）
 uint8_t panelRot = 2;      // 屏幕校准：扫描方向
+// 旧版 pinv、prot 可能保留首次刷机时的临时校准，冷启动后改用新版覆盖值。
+const char PANEL_INV_KEY[] = "pinv2";
+const char PANEL_ROT_KEY[] = "prot2";
 
 
 // ---------- 颜色 ----------
@@ -259,7 +262,8 @@ void handleLine(const String &line) {
     uint32_t ms = doc["ms"] | 0;
     capUntil = ms ? millis() + ms : 0;
   } else if (!strcmp(t, "hello")) {  // buddy.py 识别板子上是不是本固件、什么版本（决定要不要烧录）
-    Host.printf("HELLO {\"fw\":\"%s\"%s}\n", FW_VERSION, netHelloFields().c_str());
+    Host.printf("HELLO {\"fw\":\"%s\",\"inv\":%d,\"rot\":%d%s}\n",
+                FW_VERSION, panelInv, panelRot, netHelloFields().c_str());
   } else if (!strcmp(t, "pair")) {  // Wi-Fi 配对：只认串口（插着 USB 是可信通道），网络上来的一律忽略
     if (!lineFromNet) netPair(doc);
   } else if (!strcmp(t, "net")) {  // 电脑的最新地址（也只认串口）
@@ -283,8 +287,8 @@ void handleLine(const String &line) {
     if (doc["inv"].is<int>() || doc["rot"].is<int>()) {  // 屏幕校准：反色 / 扫描方向
       if (doc["inv"].is<int>()) panelInv = (int)doc["inv"] == 1;
       if (doc["rot"].is<int>()) panelRot = constrain((int)doc["rot"], 0, 3);
-      prefs.putBool("pinv", panelInv);
-      prefs.putUChar("prot", panelRot);
+      prefs.putBool(PANEL_INV_KEY, panelInv);
+      prefs.putUChar(PANEL_ROT_KEY, panelRot);
       fixPanel();
     }
     if (doc["sy"].is<int>() || doc["diag"].is<int>()) settingsDebug(doc["sy"] | -1, doc["diag"] | -1);  // 调试：设置页滚动 / 展开诊断
@@ -922,8 +926,8 @@ void setup() {
   {
     Preferences p;  // setup 里 prefs 还没打开，先单独读校准值
     p.begin("buddy", true);
-    panelInv = p.getBool("pinv", true);
-    panelRot = p.getUChar("prot", 2);
+    panelInv = p.getBool(PANEL_INV_KEY, panelInv);
+    panelRot = p.getUChar(PANEL_ROT_KEY, panelRot);
     p.end();
   }
   fixPanel();
