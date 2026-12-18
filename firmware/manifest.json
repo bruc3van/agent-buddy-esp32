@@ -1,5 +1,5 @@
 {
-  "version": "v4.6.8",
+  "version": "v4.6.9",
   "chip": "esp32s3",
   "fqbn": "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=4M,CDCOnBoot=cdc,USBMode=hwcdc,PartitionScheme=huge_app",
   "core": "esp32:esp32@3.3.12",
@@ -8,8 +8,8 @@
     "U8g2@2.36.19",
     "ArduinoJson@7.4.3"
   ],
-  "built": "2026-12-15T18:56:08+08:00",
-  "commit": "f3d6eba",
+  "built": "2026-12-18T11:02:59+08:00",
+  "commit": "9639f08",
   "parts": [
     [
       "0x0",
