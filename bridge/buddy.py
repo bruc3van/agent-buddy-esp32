@@ -10,7 +10,7 @@
   buddy flash [--build] [--erase] [--port P]
                             烧录固件：默认用 firmware/ 里预编译的版本，不需要装 Arduino
   buddy build               用 arduino-cli 编译固件并更新 firmware/（开发用）
-  buddy hooks on|off [--antigravity]  注册或移除 hooks，加 --antigravity 时只修改 Antigravity 桌面版配置
+  buddy hooks on|off [--antigravity | --dsmatrix]  注册或移除 hooks，可指定单个客户端
   buddy agents [claude|codex|deepseek|antigravity on|off]
                             查看或修改屏幕上启用哪些 Agent（保存在板子上）
   buddy wifi [SSID] [密码] [--forget]
@@ -38,6 +38,8 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
+
+from pathlib import Path
 
 import host
 
@@ -687,7 +689,7 @@ def detect_agents():
     agy_app = app_exists("/Applications/Antigravity.app", [("Programs", "Antigravity")])
     dsh_official_cli = os.path.exists(DSH_DESKTOP_CLI) or bool(shutil.which("dsh"))
     dsh_alt = bool(dsh_alt_version())
-    dsh_pro = bool(dsh_pro_home())
+    dsh_pro = bool(dsh_pro_home() or matrix_installed())
     return {
         "claude": os.path.isdir(os.path.dirname(CLAUDE_SETTINGS)) or bool(shutil.which("claude")) or claude_app,
         "codex": os.path.isdir(CODEX_DIR) or bool(shutil.which("codex")) or codex_app,
@@ -963,7 +965,6 @@ DSH_BUNDLE_DIR = os.path.join(DSH_HOME, "agent-buddy-bundle")
 # 它的 runtime 是 asar，不能用 node_modules 路径直接读版本；CLI 要用 Electron 以 Node 模式启动。
 DSH_PRO_HOME = os.path.expanduser(os.path.join("~", ".bruc3van-dsh-desktop", "enterprise", "dsh"))
 DSH_PRO_PROFILE = os.path.join(DSH_PRO_HOME, "profiles", "web")
-DSH_PRO_HOOKS = os.path.join(DSH_PRO_HOME, "agent-buddy-hooks.json")
 DSH_PRO_LAUNCHER = os.path.join(DSH_ALT_APP, "resources", "dsh-cli.mjs")
 DSH_PRO_ASAR = os.path.join(DSH_ALT_RUNTIME, "app.asar")
 
@@ -1026,10 +1027,76 @@ def dsh_pro_cli(home):
     return [exe, launcher], env
 
 
-def dsh_pro_plugin_version(home, pkg):
+MATRIX_HOME = Path.home() / ".dsmatrix" / "dsh"
+MATRIX_PROFILE = MATRIX_HOME / "profiles" / "desktop"
+MATRIX_APP = (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "DSMatrix" if IS_WIN
+              else Path("/Applications/DSMatrix.app/Contents"))
+MATRIX_RESOURCES = MATRIX_APP / ("resources" if IS_WIN else "Resources")
+
+
+def matrix_installed():
+    return (MATRIX_PROFILE / "package.json").is_file()
+
+
+def matrix_version():
+    runtime = MATRIX_RESOURCES / "runtime" / "primary-runtime" / "runtime.json"
     try:
-        with open(os.path.join(home, "profiles", "web", "node_modules", *pkg.split("/"), "package.json"), encoding="utf-8") as f:
-            return json.load(f).get("version")
+        return json.loads(runtime.read_text(encoding="utf-8"))["desktopVersion"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def matrix_hooks(on):
+    if not matrix_installed():
+        bad(f"找不到 DSMatrix 配置目录 {MATRIX_PROFILE}")
+        return False
+    if on and not matrix_plugin():
+        return False
+    if on:
+        version = profile_version(MATRIX_PROFILE, DSH_PLUGIN)
+        if dsh_bundle_spec(MATRIX_PROFILE, MATRIX_HOME / "agent-buddy-bundle", version):
+            sync_bundle(MATRIX_PROFILE / "node_modules" / DSH_BUNDLE, version)
+    return custom_hooks("DSMatrix", MATRIX_PROFILE, on)
+
+
+def matrix_plugin():
+    version = matrix_version()
+    packages = (DSH_PLUGIN, DSH_PROTOCOL)
+    installed = [profile_version(MATRIX_PROFILE, pkg) for pkg in packages]
+    if all(installed) and installed[0] == installed[1] and (not version or installed[0] == version):
+        return True
+    exe = MATRIX_APP / ("DSMatrix.exe" if IS_WIN else "MacOS/DSMatrix")
+    asar = MATRIX_RESOURCES / "app.asar"
+    if not version or not exe.is_file() or not asar.is_file():
+        bad("DSMatrix：无法定位匹配的内核和命令行")
+        return False
+    launcher = asar / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"
+    spec = dsh_bundle_spec(MATRIX_PROFILE, MATRIX_HOME / "agent-buddy-bundle", version)
+    cmd = [exe, "--expose-internals", launcher, "plugin", "--profile", "desktop", "add",
+           "--save-exact", *(f"{pkg}@{version}" for pkg in packages)]
+    if spec:
+        cmd.append(spec)
+    modules = MATRIX_PROFILE / "node_modules"
+    market = modules / "dsh-market-pro"
+    ignored = modules / ".ignored" / market.name
+    # pnpm 会移走由客户端预装、未列入 dependencies 的市场插件。
+    restore = market.exists() and not ignored.exists()
+    env = dict(os.environ, DSH_HOME=str(MATRIX_HOME), ELECTRON_RUN_AS_NODE="1")
+    try:
+        result = subprocess.run(cmd, env=env, capture_output=True, encoding="utf-8", errors="replace",
+                                creationflags=NO_WINDOW if IS_WIN else 0)
+    finally:
+        if restore and not market.exists() and ignored.exists():
+            ignored.rename(market)
+    if result.returncode or any(profile_version(MATRIX_PROFILE, pkg) != version for pkg in packages):
+        bad(f"DSMatrix：安装 hooks {version} 失败，{(result.stderr or result.stdout).strip()[-200:]}")
+        return False
+    return True
+
+
+def profile_version(profile, pkg):
+    try:
+        return json.loads((profile / "node_modules" / pkg / "package.json").read_text(encoding="utf-8")).get("version")
     except (OSError, ValueError):
         return None
 
@@ -1037,7 +1104,7 @@ def dsh_pro_plugin_version(home, pkg):
 def dsh_pro_plugin(home):
     """给 DSH Desktop Pro 的 web profile 安装和内核同版本的 hooks 插件。"""
     ver = dsh_pro_version()
-    need = [p for p in (DSH_PLUGIN, DSH_PROTOCOL) if not dsh_pro_plugin_version(home, p) or (ver and dsh_pro_plugin_version(home, p) != ver)]
+    need = [p for p in (DSH_PLUGIN, DSH_PROTOCOL) if not profile_version(Path(DSH_PRO_PROFILE), p) or (ver and profile_version(Path(DSH_PRO_PROFILE), p) != ver)]
     if not need:
         return True
     cli = dsh_pro_cli(home)
@@ -1055,29 +1122,24 @@ def dsh_pro_plugin(home):
     return True
 
 
-def dsh_pro_hooks(on):
-    """DSH Desktop Pro 的独立 home：安装插件并把 hooks 配置写进它自己的 web profile。"""
-    home = dsh_pro_home()
-    if not home:
-        return True
-    if on and not dsh_pro_plugin(home):
-        return False
-    patch = os.path.join(home, "profiles", "web", "cordis.patch.yml")
-    changed, bk = dsh_patch_edit(patch, on, dsh_block(DSH_PRO_HOOKS))
+def custom_hooks(label, profile, on):
+    hooks = str(profile.parent.parent / "agent-buddy-hooks.json")
+    patch = str(profile / "cordis.patch.yml")
+    changed, bk = dsh_patch_edit(patch, on, dsh_block(hooks))
     want = dsh_hooks_json()
     try:
-        with open(DSH_PRO_HOOKS, encoding="utf-8") as f:
+        with open(hooks, encoding="utf-8") as f:
             have = f.read()
     except OSError:
         have = None
     if on and have != want:
-        write_atomic(DSH_PRO_HOOKS, want)
+        write_atomic(hooks, want)
         changed = True
     elif not on and have is not None:
-        os.remove(DSH_PRO_HOOKS)
+        os.remove(hooks)
         changed = True
-    ok("DSH Desktop Pro hooks " + ("已写入" if on else "已移除") + ("（原文件已备份）" if bk else "")
-       + ("；完全退出 DSH Desktop Pro 再打开生效" if on else ""))
+    ok(f"{label} hooks " + ("已写入" if on else "已移除") + ("（原文件已备份）" if bk else "")
+       + (f"；完全退出 {label} 再打开生效" if on else ""))
     return True
 
 
@@ -1186,19 +1248,26 @@ def dsh_bundle_spec(profile_dir, bundle_dir, version):
             return None
         if not os.path.samefile(os.path.join(profile_dir, spec[5:]), bundle_dir):
             return None
-        path = os.path.join(bundle_dir, "package.json")
+    except (OSError, ValueError):
+        return None
+    return spec if sync_bundle(bundle_dir, version) else None
+
+
+def sync_bundle(bundle_dir, version):
+    path = os.path.join(bundle_dir, "package.json")
+    try:
         with open(path, encoding="utf-8") as f:
             pkg = json.load(f)
     except (OSError, ValueError):
-        return None
+        return False
     if pkg.get("name") != DSH_BUNDLE:
-        return None
+        return False
     deps = pkg.setdefault("dependencies", {})
     if any(deps.get(p) != version for p in (DSH_PLUGIN, DSH_PROTOCOL)):
         deps.update({DSH_PLUGIN: version, DSH_PROTOCOL: version})
         backup(path, "install")
         write_atomic(path, json.dumps(pkg, indent=2, ensure_ascii=False) + "\n")
-    return spec
+    return True
 
 
 def dsh_profile_ready(profile, cli, version):
@@ -1233,6 +1302,8 @@ def dsh_profile_ready(profile, cli, version):
 
 
 def has_official_dsh():
+    if matrix_installed() and Path(DSH_HOME).resolve() == MATRIX_HOME.resolve():
+        return False
     alt = bool(dsh_alt_version())
     if os.path.exists(DSH_DESKTOP_CLI) or shutil.which("dsh"):
         return True
@@ -1263,10 +1334,16 @@ def dsh_patch_edit(path, on, block=None):
             text = f.read()
     except FileNotFoundError:
         text = ""
+    # DSMatrix 保存 YAML 时会去掉标记注释和路径引号。
+    legacy = (r"(?m)^- insert:\n    - id: agent-buddy-hooks\n"
+              r"""      name: ['"]?@deepseek-ai/dsh-hooks-claude-code['"]?\n"""
+              r"      config:\n        configPath: [^\n]*agent-buddy-hooks\.json[^\n]*\n"
+              r"        defaultTimeoutMs: 5000(?:\n|$)")
     mark = re.escape(DSH_MARK)
     new = re.sub(
         rf"(?m)(?:^\n?{mark}：[^\n]*\n)?^- insert:\n    - id: agent-buddy-hooks\n"
         rf"(?:[ \t]+[^\n]*\n|\n)*{mark} 结束 ----(?:\n|$)", "", text)
+    new = re.sub(legacy, "", new)
     if on:
         new = (new.rstrip("\n") + "\n" if new.strip() else "") + (block or dsh_block())
     if new == text:
@@ -1284,13 +1361,15 @@ def deepseek_hooks(on):
     dsh-hooks-claude-code 插件指向它。没装 dsh 就跳过。前后用标记行包起来，移除时只删这一段。"""
     desktop = os.path.exists(DSH_DESKTOP_CLI)
     pro = dsh_pro_home()
-    if not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop and not pro and not dsh_alt_version():
+    matrix = matrix_installed()
+    if not matrix and not os.path.isdir(DSH_HOME) and not shutil.which("dsh") and not desktop and not pro and not dsh_alt_version():
         info("没装 DeepSeek Harness（dsh），跳过")
         return True
-    pro_ok = dsh_pro_hooks(on) if pro else True                 # DSH Desktop Pro（独立 home 的 web profile）
+    pro_ok = not pro or ((not on or dsh_pro_plugin(pro)) and custom_hooks("DSH Desktop Pro", Path(DSH_PRO_PROFILE), on))
+    matrix_ok = not matrix or matrix_hooks(on)
     alt_ok = dsh_alt_hooks(on) if dsh_alt_version() else True  # DSH Desktop（web profile）走组合包
     official_ok = deepseek_hooks_official(on) if has_official_dsh() else True
-    return official_ok and alt_ok and pro_ok
+    return official_ok and alt_ok and pro_ok and matrix_ok
 
 
 def deepseek_hooks_official(on):
@@ -1369,6 +1448,24 @@ def agy_cli_info():
 
 
 # ---------------- 状态 ----------------
+def custom_status(label, profile, version):
+    hooks = profile.parent.parent / "agent-buddy-hooks.json"
+    try:
+        patch = (profile / "cordis.patch.yml").read_text(encoding="utf-8-sig")
+        registered = (patch.count("id: agent-buddy-hooks") == 1 and hooks.as_posix() in patch
+                      and json.loads(hooks.read_text(encoding="utf-8")) == json.loads(dsh_hooks_json()))
+    except (OSError, ValueError):
+        registered = False
+    plugin = profile_version(profile, DSH_PLUGIN)
+    protocol = profile_version(profile, DSH_PROTOCOL)
+    if not registered:
+        bad(f"{label} hooks：需要重新注册（{TOOL} hooks on）")
+    elif not plugin or plugin != protocol or (version and plugin != version):
+        bad(f"{label} hooks：插件缺失或版本不匹配（{TOOL} hooks on）")
+    else:
+        ok(f"{label} hooks：已注册，插件 {plugin}")
+
+
 def status():
     out("Agent Buddy 状态")
     pid = running_pid()
@@ -1452,25 +1549,11 @@ def status():
     elif agents["antigravity"]:
         bad(f"Antigravity 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
     pro = dsh_pro_home()
+    matrix = matrix_installed()
     if pro:
-        ver = dsh_pro_version()
-        plug = dsh_pro_plugin_version(pro, DSH_PLUGIN)
-        proto = dsh_pro_plugin_version(pro, DSH_PROTOCOL)
-        patch = os.path.join(pro, "profiles", "web", "cordis.patch.yml")
-        try:
-            with open(patch, encoding="utf-8-sig") as f:
-                hooked = DSH_MARK in f.read()
-        except OSError:
-            hooked = False
-        hooked = hooked and os.path.exists(DSH_PRO_HOOKS)
-        if not hooked:
-            bad(f"DSH Desktop Pro hooks：没有注册（{TOOL} hooks on）")
-        elif not plug or not proto:
-            bad(f"DSH Desktop Pro hooks：缺 hooks 插件（{TOOL} hooks on）")
-        elif ver and (plug != ver or proto != ver):
-            bad(f"DSH Desktop Pro 内核已更新到 {ver}，hooks 插件还是 {plug}（{TOOL} hooks on 更新，再重启）")
-        else:
-            ok(f"DSH Desktop Pro hooks：已注册，插件 {plug}")
+        custom_status("DSH Desktop Pro", Path(DSH_PRO_PROFILE), dsh_pro_version())
+    if matrix:
+        custom_status("DSMatrix", MATRIX_PROFILE, matrix_version())
     alt = dsh_alt_version()
     if alt:
         have, plug = dsh_alt_installed()
@@ -1506,7 +1589,7 @@ def status():
             hooked = False
             bad(f"DeepSeek Harness 桌面版：还没打开过（打开一次后运行 {TOOL} hooks on）")
         (ok if hooked else bad)("DeepSeek Harness hooks：" + ("已注册" if hooked else f"需要更新（{TOOL} hooks on）"))
-    if alt or pro or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
+    if alt or pro or matrix or os.path.isdir(DSH_HOME) or shutil.which("dsh") or os.path.exists(DSH_DESKTOP_CLI):
         key = os.environ.get("DEEPSEEK_API_KEY") or os.path.exists(os.path.join(STATE, "deepseek_key"))
         info("DeepSeek 余额 / 用量：从 magpie 读" + ("；没开 magpie 时用 API Key 查余额" if key else "（没开 magpie 时可设 DEEPSEEK_API_KEY 查余额）"))
     try:
@@ -1745,7 +1828,9 @@ def main():
     au = sub.add_parser("autostart")
     au.add_argument("onoff", choices=["on", "off"])
     hk = sub.add_parser("hooks")
-    hk.add_argument("--antigravity", action="store_true")
+    target = hk.add_mutually_exclusive_group()
+    target.add_argument("--antigravity", action="store_true")
+    target.add_argument("--dsmatrix", action="store_true")
     hk.add_argument("onoff", choices=["on", "off"])
     ag = sub.add_parser("agents")
     ag.add_argument("agent", nargs="?", choices=["claude", "codex", "deepseek", "antigravity"])
@@ -1793,6 +1878,8 @@ def main():
         on = a.onoff == "on"
         if a.antigravity:
             return 0 if antigravity_hooks(on) else 1
+        if a.dsmatrix:
+            return 0 if matrix_hooks(on) else 1
         return 0 if claude_hooks(on) & codex_hooks(on) & deepseek_hooks(on) & antigravity_hooks(on) else 1
     if a.cmd == "agents":
         if a.agent and not a.onoff:

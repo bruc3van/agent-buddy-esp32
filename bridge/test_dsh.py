@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +10,33 @@ import buddy
 
 
 class DshHooksTest(unittest.TestCase):
+    def test_matrix_desktop_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ, HOME=root, USERPROFILE=root, LOCALAPPDATA=root)
+            home = Path(root) / ".dsmatrix/dsh"
+            profile = home / "profiles/desktop"
+            profile.mkdir(parents=True)
+            (profile / "package.json").write_text("{}")
+            for pkg in (buddy.DSH_PLUGIN, buddy.DSH_PROTOCOL):
+                module = profile / "node_modules" / pkg
+                module.mkdir(parents=True)
+                (module / "package.json").write_text('{"version":"0.3.0-rc.3"}')
+            patch = profile / "cordis.patch.yml"
+            hooks = home / "agent-buddy-hooks.json"
+            other = "- id: ui-cua\n  config:\n    enabled: true\n"
+            block = buddy.dsh_block(hooks.as_posix())
+            legacy = block[block.index("- insert:"):block.rindex(buddy.DSH_MARK)].replace('"', '')
+            patch.write_text(legacy + other, encoding="utf-8")
+            cmd = [sys.executable, buddy.__file__, "hooks", "--dsmatrix"]
+            for _ in range(2):
+                subprocess.run(cmd + ["on"], env=env, check=True, capture_output=True)
+                self.assertEqual(patch.read_text(encoding="utf-8"), other + block)
+                self.assertEqual(json.loads(hooks.read_text(encoding="utf-8")), json.loads(buddy.dsh_hooks_json()))
+            subprocess.run(cmd + ["off"], env=env, check=True, capture_output=True)
+            self.assertEqual(patch.read_text(encoding="utf-8"), other)
+            self.assertFalse(hooks.exists())
+            self.assertFalse((Path(root) / ".dsh").exists())
+
     def test_repair_and_remove_duplicate_registration(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "cordis.patch.yml"
